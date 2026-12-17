@@ -174,3 +174,8 @@ lite-esp32s3/
 差分を取ること。ホストでのコンパイル成功は表示の検証ではない。
 現在は Adafruit ILI9341/GFX/BusIO を src/display/adafruit/ に
 同梱して使う（来歴は同フォルダの README-vendored.md）。
+
+## 謝辞
+
+- yakitamaさん
+- だて_dateさん
