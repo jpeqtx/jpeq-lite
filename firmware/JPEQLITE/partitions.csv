@@ -1,0 +1,15 @@
+# JPEQ Lite integrated partition table, 8MB flash (XIAO ESP32S3).
+# Decision and arithmetic: ../../INTEGRATION-REPORT-v0.1.md section 2.
+# app0/app1 0x220000 (2.125MiB) each; LittleFS 0x3A0000 (3.625MiB)
+# holding two dictionary generations (cap 1,450,000 B each) + state +
+# logs + CA bundle; coredump 64KiB.  Changing this table later requires
+# a USB reflash; OTA cannot rewrite it.  Confirm the Arduino builder
+# picks up this file (PartitionScheme=custom) at first compile --
+# unverified while the toolchain download is blocked.
+# Name,     Type, SubType,  Offset,   Size,     Flags
+nvs,        data, nvs,      0x9000,   0x5000,
+otadata,    data, ota,      0xe000,   0x2000,
+app0,       app,  ota_0,    0x10000,  0x220000,
+app1,       app,  ota_1,    0x230000, 0x220000,
+littlefs,   data, spiffs,   0x450000, 0x3A0000,
+coredump,   data, coredump, 0x7F0000, 0x10000,

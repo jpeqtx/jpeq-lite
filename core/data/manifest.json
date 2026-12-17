@@ -1,0 +1,59 @@
+[
+  {
+    "namespace": "dcr",
+    "source": "../../logic-completeness-2026-12-13/dcr_dict.json",
+    "source_bytes": 908303,
+    "source_sha256": "78e15c6592c42818d9649a0b36781b263500e87f10fdebe488a69ea412ef1427",
+    "output": "data/dcr_dict.bin",
+    "output_bytes": 421898,
+    "output_sha256": "0375b4e5f504ae924809247538b3b72fca6e1bea21e75ba91bc7b27d3b86acb4",
+    "entries": 5104,
+    "index_bytes": 142912,
+    "pool_bytes": 278922,
+    "header_bytes": 64,
+    "untranslated_entries": 0,
+    "en_with_japanese_entries": 0,
+    "range_entries": 17,
+    "entries_with_source": 4021,
+    "status_counts": {
+      "existing JPEQ v3.9 form": 1,
+      "existing JPEQ v3.9 tag": 1,
+      "fixed_form_exception": 1,
+      "normal/unspecified": 5080,
+      "proposal_pending_decision": 1,
+      "proposed, in the [[TYPHOON INFO]] style": 2,
+      "proposed, parallel to <<J-ALERT>>": 1,
+      "reserved": 16,
+      "resolved_by_reference": 1
+    },
+    "flatten_stats": {
+      "meta_section_excluded": 1,
+      "note_fields_excluded": 2055
+    },
+    "verified": "crc+sort+bounds+full round-trip+determinism"
+  },
+  {
+    "namespace": "jpeq",
+    "source": "../../logic-completeness-2026-12-13/jpeq_dict.json",
+    "source_bytes": 332660,
+    "source_sha256": "6e9a75ffe2667e2f8b89d43a18c378c15072c86464f55e1f20f33453bcdc1557",
+    "output": "data/jpeq_dict.bin",
+    "output_bytes": 464389,
+    "output_sha256": "23269e2a1094d6dd11b2c81635679b5cd681228cd879229562dc259d7b22c10d",
+    "entries": 5481,
+    "index_bytes": 153468,
+    "pool_bytes": 310857,
+    "header_bytes": 64,
+    "untranslated_entries": 0,
+    "en_with_japanese_entries": 0,
+    "range_entries": 0,
+    "entries_with_source": 0,
+    "status_counts": {
+      "normal/unspecified": 5481
+    },
+    "flatten_stats": {
+      "empty_sections": 1
+    },
+    "verified": "crc+sort+bounds+full round-trip+determinism"
+  }
+]

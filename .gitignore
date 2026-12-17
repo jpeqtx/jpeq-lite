@@ -1,0 +1,13 @@
+# JPEQ Lite .gitignore draft (rename to .gitignore at publish)
+send_config.h
+wifi_config.h
+ota_sign_key.hex
+*.log
+*.bin
+!core/data/*.bin
+*.zip
+build/
+build-*/
+__pycache__/
+reticulum-queue.jsonl
+lxmf-storage/

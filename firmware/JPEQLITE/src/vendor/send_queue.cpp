@@ -1,0 +1,86 @@
+#include "jpeq_lite/send_queue.h"
+
+#include <algorithm>
+
+namespace jpeq_lite {
+
+int normalPriorityForText(const std::string& text) {
+  auto starts = [&](const char* prefix) {
+    return text.rfind(prefix, 0) == 0;
+  };
+  if (starts("[[SCH_TX]]")) return priority::kScheduled;
+  if (starts("[[TSUNAMI") || starts("[TSUNAMI") ||
+      starts("[MAJOR TSUNAMI"))
+    return priority::kTsunami;
+  if (starts("[[EARTHQUAKE]]") || starts("[EQ]") ||
+      starts("[[MEGAQUAKE"))
+    return priority::kNormalEq;
+  if (starts("[[WEATHER WARNING]]") || starts("[[MARINE") ||
+      starts("[[TORNADO") || starts("[WX]") || starts("[MW]"))
+    return priority::kNormalWeather;
+  if (starts("[[TYPHOON INFO]]") || starts("[TY ") ||
+      starts("[TY No.") || starts("[[RIVER FLOOD]]") ||
+      starts("[[VOLCANO") || starts("[VOLCANO]"))
+    return priority::kNormalTyphoon;  // rank 6: typhoon/flood/volcano
+  return priority::kNormalOther;
+}
+
+PrioritySendQueue::PushResult PrioritySendQueue::push(SendItem item, double now,
+                                                      double dedupWindowSec) {
+  if (item.text.size() > maxTextBytes_) return PushResult::kRejectedOversize;
+  // Python skip_dedup (URL lines): neither checked nor recorded.
+  if (dedupWindowSec > 0 && !item.skip_dedup) {
+    recent_.erase(std::remove_if(recent_.begin(), recent_.end(),
+                                 [&](const Recent& r) {
+                                   return now - r.at > dedupWindowSec;
+                                 }),
+                  recent_.end());
+    // Dedup key includes the DM target: the same reply text to two
+    // different requesters must both go out (Python dedups per
+    // channel; a DM target is its own channel here).
+    std::string dedup_key = item.target + "\x1f" + item.text;
+    for (const auto& r : recent_)
+      if (r.text == dedup_key) return PushResult::kSuppressedDuplicate;
+    recent_.push_back({dedup_key, now});
+    if (recent_.size() > kRecentCap)
+      recent_.erase(recent_.begin(),
+                    recent_.begin() + (recent_.size() - kRecentCap));
+  }
+  Entry entry{item.priority, counter_++, std::move(item)};
+  heap_.push_back(std::move(entry));
+  std::push_heap(heap_.begin(), heap_.end(), lowerPrecedence);
+  if (heap_.size() > maxSize_) {
+    // Drop lowest priority; among ties the newest (largest seq).
+    auto victim = std::max_element(
+        heap_.begin(), heap_.end(), [](const Entry& a, const Entry& b) {
+          if (a.priority != b.priority) return a.priority < b.priority;
+          return a.seq < b.seq;
+        });
+    if (victim->item.interrupt) {
+      // Every queued chunk is EEW/J-ALERT/L-ALERT class: interrupt
+      // chunks are
+      // never dropped, so the queue grows past the cap instead
+      // (PSRAM-backed; counted for the log/stat surface). Python
+      // would drop one here; this is a deliberate strengthening.
+      ++urgent_overflow_;
+    } else {
+      bool droppedNew = (victim->seq == counter_ - 1);
+      heap_.erase(victim);
+      std::make_heap(heap_.begin(), heap_.end(), lowerPrecedence);
+      ++dropped_;
+      if (droppedNew) return PushResult::kDroppedOverflow;
+    }
+  }
+  if (heap_.size() > high_water_) high_water_ = heap_.size();
+  return PushResult::kQueued;
+}
+
+std::optional<SendItem> PrioritySendQueue::pop() {
+  if (heap_.empty()) return std::nullopt;
+  std::pop_heap(heap_.begin(), heap_.end(), lowerPrecedence);
+  SendItem item = std::move(heap_.back().item);
+  heap_.pop_back();
+  return item;
+}
+
+}  // namespace jpeq_lite

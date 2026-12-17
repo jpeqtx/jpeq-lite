@@ -1,0 +1,1 @@
+{"channels":[{"name":"JPEQLITE","psk_b64":""},{"name":"LongFast","psk_b64":""}],"default_key_b64":"","hop_limit":3,"lite_node":"!3c65039e","mqtt":{"host":"","keepalive_sec":60,"password":"","port":1883,"tls":false,"topic_prefix":"msh/JP/","username":""},"node":{"id":"","long_name":"YN_Retro","short_name":"YN_R"},"send_channel":"JPEQLITE","state_path":""}
