@@ -1,0 +1,88 @@
+// sat_frame_route.hpp -- satellite frame routing before the
+// pipeline: which frames enter the urgent queue, which enter the
+// normal queue, and which must not enter either queue.
+//
+// L-ALERT (MT44 providers 1 and 4) and J-ALERT (providers 2 and
+// 3) both belong in the urgent queue.  Provider 1 was previously
+// classified as normal here even though the pipeline gave it
+// priority 1, so a real L-ALERT could wait behind, or be dropped
+// with, ordinary satellite traffic.
+//
+// Empty/null MT44 frames carry no report.  They still prove the
+// receiver is tracking, but queueing them lets content-free
+// frames occupy the normal queue and displace real reports.
+#pragma once
+
+#if __has_include("dcr_link.hpp")
+#include "dcr_link.hpp"         // host build (-I spresense-link/include)
+#else
+#include "vendor/dcr_link.hpp"  // Arduino sketch layout (sync_modules.sh)
+#endif
+
+namespace jpeqlite_sat {
+
+enum class SatFrameRoute {
+  kDropEmptyMt44,
+  kNormal,
+  kEew,
+  kAlert,  // J-ALERT or L-ALERT
+};
+
+inline SatFrameRoute classify_sat_frame(const dcr::Frame& frame) {
+  if (frame.mt == 44) {
+    dcr::Mt44 m;
+    if (!dcr::decodeMt44(frame.raw, m)) return SatFrameRoute::kNormal;
+    if (m.empty || (m.a1 == 0 && m.a3 == 0 && m.a4 == 0))
+      return SatFrameRoute::kDropEmptyMt44;
+    if (m.a2 == 111 && m.a3 >= 1 && m.a3 <= 4)
+      return SatFrameRoute::kAlert;
+    return SatFrameRoute::kNormal;
+  }
+  if (frame.mt == 43 && dcr::gi(frame.raw, 17, 4) == 1)
+    return SatFrameRoute::kEew;
+  return SatFrameRoute::kNormal;
+}
+
+inline uint8_t sat_frame_urgent_kind(SatFrameRoute route) {
+  if (route == SatFrameRoute::kAlert) return 2;
+  if (route == SatFrameRoute::kEew) return 1;
+  return 0;
+}
+
+// Raw-frame log gate: log each distinct MT43/MT44 frame once so
+// a telegram can be audited bit-by-bit afterwards (2026-12-20:
+// the Vn=0 / marine code 1024 MT43 frame left no raw record).
+// MT43 and MT44 keep separate seen sets so the two never mask
+// each other.  The hash masks the status bits (SDMT/SDM churn)
+// exactly as the previous MT44-only log did, so repeated
+// broadcasts of the same telegram do not fill the log.
+class RawFrameLogGate {
+ public:
+  // True exactly once per distinct frame (per message type).
+  bool first_sighting(const dcr::Frame& frame) {
+    if (frame.mt != 43 && frame.mt != 44) return false;
+    uint32_t hash = 2166136261u;
+    for (size_t i = 0; i < frame.raw.size(); ++i) {
+      uint8_t b = frame.raw[i];
+      if (i == 1) b &= 0xFC;  // mask SDMT/SDM: status churn only
+      if (i == 2) b = 0;
+      hash ^= b;
+      hash *= 16777619u;
+    }
+    Seen& seen = (frame.mt == 43) ? seen43_ : seen44_;
+    for (size_t i = 0; i < seen.n; ++i)
+      if (seen.hash[i] == hash) return false;
+    seen.hash[seen.n++ % 64] = hash;
+    return true;
+  }
+
+ private:
+  struct Seen {
+    uint32_t hash[64] = {0};
+    size_t n = 0;
+  };
+  Seen seen43_;
+  Seen seen44_;
+};
+
+}  // namespace jpeqlite_sat

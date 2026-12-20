@@ -90,7 +90,13 @@ CrossIdentity eqIdentity(const EqReport& report,
     std::optional<int> code =
         epicenterCodeForName(report.hypocenter_name_jp);
     if (!code) code = xml_epicenter_code;
-    subject = eqSubject(minute, code, report.hypocenter_name_jp);
+    // Unknown-hypocenter spellings differ per source (P2P empty
+    // vs Wolfx investigating, 2026-12-18 21:55 PRELIM pair);
+    // normalize so the copies collide on minute+facets.
+    std::string name = report.hypocenter_name_jp;
+    if (name.find("調査中") != std::string::npos || name == "不明")
+      name.clear();
+    subject = eqSubject(minute, code, name);
     int_subject = "eqint|" + minute;
   } else if (!report.event_id.empty()) {
     subject = "eq|net|" + report.event_id;
@@ -2205,16 +2211,27 @@ std::optional<R8Result> parseR8Json(std::string_view json,
   if (json.size() > JsonScan::kMaxInput) return std::nullopt;
   JsonScan js{json};
   R8Result out;
-  // area -> observation (later elements overwrite, Python order)
-  std::vector<AreaObservation> by_area;
-  auto upsert = [&](AreaObservation obs) {
-    for (auto& a : by_area)
-      if (a.areaCode == obs.areaCode) { a = std::move(obs); return; }
-    by_area.push_back(std::move(obs));
+  // R8 carries one array element per phenomenon family
+  // (VPWW55..61), each listing every class10 area but only
+  // that family's kinds.  Python _get_all_warnings_r8 sorts
+  // elements by reportDatetime and keeps, per (area, kind
+  // code), the latest status; active kinds are the union
+  // across elements.  Overwriting the whole area per element
+  // dropped kinds from other families and produced false
+  // LIFTED sends (Shonai storm, 2026-12-18: the VPWW59 wave
+  // element erased the VPWW58 storm kind).
+  struct KindRecord {
+    uint32_t area = 0;
+    int code = 0;
+    bool active = false;
+    int64_t epoch = 0;
+    std::size_t seq = 0;
   };
+  std::vector<KindRecord> records;
+  std::size_t seq = 0;
   bool ok = js.scanArray([&] {
     std::string report_dt;
-    std::vector<AreaObservation> element_areas;
+    std::vector<KindRecord> element_records;
     bool elem_ok = js.scanObject([&](const std::string& key) {
       if (key == "reportDatetime") return js.readScalarText(report_dt);
       if (key == "warning") {
@@ -2222,7 +2239,7 @@ std::optional<R8Result> parseR8Json(std::string_view json,
           if (wkey != "class10Items") return js.skipValue();
           return js.scanArray([&] {
             std::string area_code;
-            std::vector<int> kinds;
+            std::vector<std::pair<int, bool>> kinds;
             bool item_ok = js.scanObject([&](const std::string& ikey) {
               if (ikey == "areaCode")
                 return js.readScalarText(area_code);
@@ -2238,9 +2255,14 @@ std::optional<R8Result> parseR8Json(std::string_view json,
                         return js.skipValue();
                       });
                   if (!kind_ok) return false;
-                  if (status != "解除" &&
-                      status != "発表警報・注意報はなし") {
-                    if (auto v = parseIntText(code)) kinds.push_back(*v);
+                  // A codeless 発表警報・注意報はなし entry
+                  // clears nothing by itself (Python keys it
+                  // under "" and filters it out); only a
+                  // coded 解除 lifts that kind.
+                  if (auto v = parseIntText(code)) {
+                    bool active = status != "解除" &&
+                                  status != "発表警報・注意報はなし";
+                    kinds.push_back({*v, active});
                   }
                   return true;
                 });
@@ -2255,10 +2277,14 @@ std::optional<R8Result> parseR8Json(std::string_view json,
               if (weatherAreaEn(static_cast<uint32_t>(*area), &en,
                                 &url) &&
                   url == office_code) {
-                AreaObservation obs;
-                obs.areaCode = static_cast<uint32_t>(*area);
-                obs.kindCodes = kinds;
-                element_areas.push_back(std::move(obs));
+                for (auto& [code, active] : kinds) {
+                  KindRecord rec;
+                  rec.area = static_cast<uint32_t>(*area);
+                  rec.code = code;
+                  rec.active = active;
+                  rec.seq = seq++;
+                  element_records.push_back(rec);
+                }
               }
             }
             return true;
@@ -2269,15 +2295,52 @@ std::optional<R8Result> parseR8Json(std::string_view json,
     });
     if (!elem_ok) return false;
     auto epoch = parseIso8601ToEpoch(trim(report_dt));
-    for (auto& obs : element_areas) {
-      obs.reportEpoch = epoch;
-      upsert(std::move(obs));
+    for (auto& rec : element_records) {
+      rec.epoch = epoch.value_or(0);
+      records.push_back(rec);
     }
     if (epoch && *epoch > out.latest_epoch) out.latest_epoch = *epoch;
     return true;
   });
   if (!ok || !js.atEnd()) return std::nullopt;
-  out.areas = std::move(by_area);
+  // Latest status per (area, kind): newer reportDatetime
+  // wins regardless of array order; ties keep the later
+  // element (Python sorts stably by reportDatetime).
+  std::vector<KindRecord> best;
+  for (const auto& rec : records) {
+    bool found = false;
+    for (auto& b : best) {
+      if (b.area == rec.area && b.code == rec.code) {
+        found = true;
+        if (rec.epoch > b.epoch ||
+            (rec.epoch == b.epoch && rec.seq > b.seq))
+          b = rec;
+        break;
+      }
+    }
+    if (!found) best.push_back(rec);
+  }
+  std::sort(best.begin(), best.end(),
+            [](const KindRecord& a, const KindRecord& b) {
+              if (a.epoch != b.epoch) return a.epoch < b.epoch;
+              return a.seq < b.seq;
+            });
+  for (const auto& rec : best) {
+    if (!rec.active) continue;
+    AreaObservation* obs = nullptr;
+    for (auto& a : out.areas)
+      if (a.areaCode == rec.area) obs = &a;
+    if (!obs) {
+      AreaObservation fresh;
+      fresh.areaCode = rec.area;
+      out.areas.push_back(std::move(fresh));
+      obs = &out.areas.back();
+    }
+    obs->kindCodes.push_back(rec.code);
+    if (rec.epoch > 0 &&
+        (!obs->reportEpoch || rec.epoch > *obs->reportEpoch))
+      obs->reportEpoch = rec.epoch;
+  }
   return out;
 }
 

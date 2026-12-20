@@ -4,11 +4,13 @@
 // about it; a NUL garbage byte produced a "len=0" rejected line).
 // Build/run:
 //   g++ -std=c++17 -Wall -Wextra -fsanitize=address,undefined
-//     sat_watch_test.cpp -o /tmp/sat_watch_test && /tmp/sat_watch_test
+//     -I../spresense-link/include sat_watch_test.cpp
+//     -o /tmp/sat_watch_test && /tmp/sat_watch_test
 #include <cstdio>
 #include <cstring>
 #include <string>
 
+#include "JPEQLITE/src/sat_frame_route.hpp"
 #include "JPEQLITE/src/sat_link_watch.hpp"
 
 using jpeqlite_sat::SatLineAssembler;
@@ -137,10 +139,100 @@ static void test_housekeeping() {
   CHECK(!jpeqlite_sat::is_spresense_housekeeping(""));
 }
 
+struct FrameBuilder {
+  dcr::Frame frame;
+  FrameBuilder(int mt) {
+    frame.mt = mt;
+    frame.raw.fill(0);
+    put(0, 8, 0x9A).put(8, 6, mt);
+  }
+  void raw_copy_from(const FrameBuilder& other) {
+    frame.raw = other.frame.raw;
+  }
+  FrameBuilder& put(int pos, int width, uint32_t value) {
+    for (int i = 0; i < width; ++i) {
+      int bit = pos + i;
+      if (value & (1u << (width - 1 - i)))
+        frame.raw[bit / 8] |= static_cast<uint8_t>(0x80 >> (bit % 8));
+    }
+    return *this;
+  }
+};
+
+static void test_frame_route() {
+  using jpeqlite_sat::SatFrameRoute;
+  using jpeqlite_sat::classify_sat_frame;
+  using jpeqlite_sat::sat_frame_urgent_kind;
+
+  // J-ALERT and L-ALERT providers all enter the urgent queue.
+  for (int provider = 1; provider <= 4; ++provider) {
+    FrameBuilder b(44);
+    b.put(24, 2, 1).put(26, 9, 111).put(35, 5, provider)
+     .put(40, 7, 74).put(214, 6, 1);
+    CHECK(classify_sat_frame(b.frame) == SatFrameRoute::kAlert);
+    CHECK(sat_frame_urgent_kind(classify_sat_frame(b.frame)) == 2);
+  }
+  // A genuine L-ALERT test telegram (A1=0, provider/hazard set)
+  // is still an alert, not an empty frame.
+  {
+    FrameBuilder b(44);
+    b.put(24, 2, 0).put(26, 9, 111).put(35, 5, 1)
+     .put(40, 7, 74).put(214, 6, 1);
+    CHECK(classify_sat_frame(b.frame) == SatFrameRoute::kAlert);
+  }
+  // Empty/null MT44 enters neither queue.
+  {
+    FrameBuilder b(44);
+    b.put(24, 2, 0).put(26, 9, 111).put(35, 5, 0)
+     .put(40, 7, 0).put(214, 6, 0);
+    CHECK(classify_sat_frame(b.frame) ==
+          SatFrameRoute::kDropEmptyMt44);
+    CHECK(sat_frame_urgent_kind(classify_sat_frame(b.frame)) == 0);
+  }
+  // EEW is urgent; other MT43 categories are normal.
+  {
+    FrameBuilder eew(43);
+    eew.put(17, 4, 1);
+    CHECK(classify_sat_frame(eew.frame) == SatFrameRoute::kEew);
+    CHECK(sat_frame_urgent_kind(classify_sat_frame(eew.frame)) == 1);
+    FrameBuilder eq(43);
+    eq.put(17, 4, 3);
+    CHECK(classify_sat_frame(eq.frame) == SatFrameRoute::kNormal);
+  }
+}
+
+static void test_raw_frame_log_gate() {
+  jpeqlite_sat::RawFrameLogGate gate;
+  // MT43: first sighting logs, repeat does not, changed content
+  // logs again.
+  FrameBuilder marine(43);
+  marine.put(17, 4, 14).put(214, 6, 0);
+  CHECK(gate.first_sighting(marine.frame));
+  CHECK(!gate.first_sighting(marine.frame));
+  FrameBuilder marine2(43);
+  marine2.put(17, 4, 14).put(214, 6, 1);
+  CHECK(gate.first_sighting(marine2.frame));
+  // Status-bit churn alone is not a new frame.
+  FrameBuilder churn = marine;
+  churn.frame.raw[1] |= 0x03;
+  churn.frame.raw[2] = 0xFF;
+  CHECK(!gate.first_sighting(churn.frame));
+  // MT44 with identical payload bits is judged separately.
+  FrameBuilder dcx(44);
+  dcx.raw_copy_from(marine);
+  CHECK(gate.first_sighting(dcx.frame));
+  CHECK(!gate.first_sighting(dcx.frame));
+  // MT63 null frames never log raw.
+  FrameBuilder nullf(63);
+  CHECK(!gate.first_sighting(nullf.frame));
+}
+
 int main() {
   test_assembler();
   test_watch();
   test_housekeeping();
+  test_frame_route();
+  test_raw_frame_log_gate();
   std::printf("sat_watch_test: %d checks, %d failures\n", g_checks,
               g_failures);
   return g_failures ? 1 : 0;

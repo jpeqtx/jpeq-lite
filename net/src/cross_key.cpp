@@ -579,6 +579,60 @@ CrossArbiter::Entry* CrossArbiter::find(const std::string& subject,
   return &entries_.back();
 }
 
+namespace {
+// Origin-minute alias (2026-12-19, real duplicates): the same
+// event's origin minute differs by one minute between sources
+// (P2P EEW 21:54 vs DCR EEW 21:55, same epicenter/M/I; P2P EQ
+// 21:50 vs Wolfx EQ 21:49, same epicenter/M/I).  Exact-minute
+// subjects therefore never collided and both copies sent.
+// Subjects eq|MM/DD HH:MM|<ep/name>, eew|... and eqint|MM/DD
+// HH:MM match an existing entry with the same kind+suffix and
+// a minute within +-2 (truncation vs rounding, report vs
+// origin).  Only an identical facet name+value counts as
+// known: a changed magnitude/intensity still emits, and a
+// cancellation (state facet) still emits.  Trade-off: a
+// distinct quake at the same epicenter with identical M/I
+// within 2 minutes is suppressed as the same report; its
+// content would be identical to what was just sent.
+bool parseMinuteSubject(const std::string& s, std::string& kind,
+                        int64_t& minute_of_year, std::string& suffix) {
+  size_t p1 = s.find('|');
+  if (p1 == std::string::npos) return false;
+  kind = s.substr(0, p1);
+  if (kind != "eq" && kind != "eew" && kind != "eqint") return false;
+  // "MM/DD HH:MM" is 11 chars after the first '|'.
+  if (s.size() < p1 + 12) return false;
+  int mo, d, h, mi;
+  if (!parseIntRange(s, p1 + 1, 2, mo) || s[p1 + 3] != '/' ||
+      !parseIntRange(s, p1 + 4, 2, d) || s[p1 + 6] != ' ' ||
+      !parseIntRange(s, p1 + 7, 2, h) || s[p1 + 9] != ':' ||
+      !parseIntRange(s, p1 + 10, 2, mi))
+    return false;
+  if (mo < 1 || mo > 12 || d < 1 || d > 31 || h > 23 || mi > 59)
+    return false;
+  minute_of_year =
+      daysFromCivil(2024, static_cast<unsigned>(mo),
+                    static_cast<unsigned>(d)) *
+          1440 +
+      h * 60 + mi;
+  suffix = s.size() > p1 + 12 ? s.substr(p1 + 12) : "";
+  return suffix.empty() || suffix[0] == '|';
+}
+bool minuteAliasSubject(const std::string& a, const std::string& b) {
+  if (a == b) return true;
+  std::string ka, kb, sa, sb;
+  int64_t ma = 0, mb = 0;
+  if (!parseMinuteSubject(a, ka, ma, sa) ||
+      !parseMinuteSubject(b, kb, mb, sb))
+    return false;
+  if (ka != kb || sa != sb) return false;
+  int64_t diff = ma > mb ? ma - mb : mb - ma;
+  const int64_t kYearMinutes = 366LL * 1440;
+  if (diff > kYearMinutes / 2) diff = kYearMinutes - diff;
+  return diff <= 2;
+}
+}  // namespace
+
 CrossDecision CrossArbiter::offer(CrossSource src, const CrossIdentity& id,
                                   bool is_update, int64_t now_sec) {
   (void)is_update;  // see header: changed values emit, equal suppress
@@ -600,15 +654,32 @@ CrossDecision CrossArbiter::offer(CrossSource src, const CrossIdentity& id,
       }
     }
     if (!known) {
+      // Minute-alias entry (see parseMinuteSubject): identical
+      // facet under a subject 1-2 minutes apart is the same
+      // report from another source.
+      for (const auto& e : entries_) {
+        if (now_sec - e.last_sec > windowSecFor(e.subject)) continue;
+        if (!minuteAliasSubject(e.subject, facet.subject)) continue;
+        for (const auto& kv : e.facets)
+          if (kv.first == facet.name && kv.second == facet.value)
+            known = true;
+        if (known) break;
+      }
+    }
+    if (!known) {
       decision.facet_new[i] = 1;
       any_new = true;
     }
   }
   decision.emit = any_new || id.force_emit;
   if (!decision.emit) {
-    // Keep subjects alive while repeats arrive.
+    // Keep subjects (and their minute aliases) alive while
+    // repeats arrive.
     for (const auto& facet : id.facets) {
       if (Entry* e = find(facet.subject, now_sec)) e->last_sec = now_sec;
+      for (auto& e : entries_)
+        if (minuteAliasSubject(e.subject, facet.subject))
+          e.last_sec = now_sec;
     }
     return decision;
   }

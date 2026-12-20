@@ -51,7 +51,7 @@ int main(int argc, char** argv) {
   check(jpeq.load(jpeq_bytes.data(), jpeq_bytes.size(), true, &err),
         "jpeq dictionary loads with CRC: " + err);
   check(dcr.entry_count() == 5104, "dcr entry count 5104");
-  check(jpeq.entry_count() == 5481, "jpeq entry count 5481");
+  check(jpeq.entry_count() == 5485, "jpeq entry count 5485");
   check(dcr.namespace_name() == "dcr", "dcr namespace");
   // Corrupt copy must be rejected, not crash.
   {
@@ -208,9 +208,8 @@ int main(int argc, char** argv) {
     s.pressure_hpa = 950; s.wind_ms = 45; s.latitude = "25.0";
     s.longitude = "130.0"; s.movement = "NNE 20km/h";
     auto lines = r.render(s);
-    check(contains(lines, "(Japanese free text omitted: undefined format)"),
-          "Japanese free text omitted visibly");
-    check(!any_japanese(lines), "typhoon: no Japanese leak");
+    check(any_japanese(lines), "typhoon: Japanese free text flows as-is");
+    check(!contains(lines, "omitted"), "typhoon: nothing omitted");
   }
   {
     Spec s; s.kind = "mt43_tsunami"; s.rc = 1; s.dc = 5; s.it = 0;
@@ -246,6 +245,18 @@ int main(int argc, char** argv) {
     check(r.render(s)[0].rfind("[[UNSUPPORTED VERSION]] Vn=2 ", 0) == 0,
           "unsupported version marking");
   }
+  for (int vn : {0, 1}) {
+    Spec s; s.kind = "mt43_marine"; s.rc = 3; s.dc = 14; s.it = 0; s.vn = vn;
+    s.time = "2026/12/20 05:35"; s.warning = 22; s.region = 5100;
+    check(!contains(r.render(s), "UNSUPPORTED VERSION"),
+          "mt43 Vn 0/1 not marked unsupported");
+  }
+  for (int vn : {0, 1, 2}) {
+    Spec s; s.kind = "mt44_l_alert"; s.country = 111; s.provider = 1;
+    s.vn = vn; s.time = "2026/12/20 05:35";
+    bool marked = contains(r.render(s), "UNSUPPORTED VERSION");
+    check(marked == (vn > 1), "mt44 unsupported marking only for Vn>=2");
+  }
   {
     Spec s; s.kind = "mt44_overseas"; s.a1 = 1; s.country = 71;
     s.provider = 5; s.hazard = 68; s.severity = 2; s.instruction = 10;
@@ -255,7 +266,7 @@ int main(int argc, char** argv) {
     check(contains(lines, "Instruction not available "
                           "(country/region library, code 10)"),
           "mt44 overseas instruction form");
-    check(contains(lines, "Instruction library version 1"),
+    check(contains(lines, "Instruction library version #2"),
           "mt44 library version line");
     check(contains(lines, "Expected onset time (reserved value, code 12000)"),
           "mt44 onset reserved form");
@@ -271,8 +282,8 @@ int main(int argc, char** argv) {
   {
     std::string leak = "[EEW] \xe9\x9c\x87\xe6\xba\x90|M:6.5";
     std::string guarded = guard_english_text(leak);
-    check(guarded == "[EEW] (untranslated)|M:6.5",
-          "guard replaces Japanese run, keeps the rest");
+    check(guarded == leak,
+          "guard passes Japanese unknown word as-is");
     check(guard_english_text("[EEW] M:6.5") == "[EEW] M:6.5",
           "guard leaves clean English untouched");
     std::string dc4 = "[NANKAI TROUGH] Headline (Japanese original, "
@@ -282,8 +293,8 @@ int main(int argc, char** argv) {
     check(guard_english_text(leak, true) == leak,
           "guard allow_japanese passes operator text");
     std::string halfwidth = "x\xef\xbd\xb6y";  // halfwidth katakana
-    check(guard_english_text(halfwidth) == "x(untranslated)y",
-          "guard catches halfwidth katakana");
+    check(guard_english_text(halfwidth) == halfwidth,
+          "guard passes halfwidth katakana as-is");
     std::string invalid = "a\xff\xfe b";
     check(guard_english_text(invalid) == "a(untranslated) b",
           "guard replaces invalid UTF-8 run");

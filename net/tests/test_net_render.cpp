@@ -53,7 +53,7 @@ int main(int argc, char** argv) {
     std::printf("dict load failed: %s\n", err.c_str());
     return 2;
   }
-  expectTrue(dict.entry_count() == 5481, "jpeq dict 5481 entries");
+  expectTrue(dict.entry_count() == 5485, "jpeq dict 5485 entries");
   NetRenderer r(&dict);
   RenderOptions opt;
   opt.now_epoch = 1797108720;  // 2026/12/13 05:52 JST title date
@@ -62,8 +62,13 @@ int main(int argc, char** argv) {
   expectEq(r.epicenterEn("千葉県北東部"), "Northeastern, CHIBA",
            "epicenter local-first order");
   expectEq(r.epicenterEn("宮城県沖"), "Off MIYAGI", "epicenter dict");
-  expectEq(r.epicenterEn("存在しない震源名"), "(untranslated)",
-           "unknown name marker, never Japanese");
+  expectEq(r.epicenterEn("存在しない震源名"), "存在しない震源名",
+           "unknown name flows in Japanese");
+  expectEq(r.epicenterEn("震源 調査中"), "Undetermined",
+           "Wolfx preliminary hypocenter undetermined");
+  expectEq(r.epicenterEn("震源調査中"), "Undetermined",
+           "undetermined variant no space");
+  expectEq(r.epicenterEn("不明"), "Undetermined", "unknown hypocenter");
   expectEq(r.prefEn("東京都"), "TOKYO", "pref_en line 921");
   expectEq(r.seaAreaEn("東京湾"), "Tokyo Bay", "_area_en line 1500");
 
@@ -88,7 +93,7 @@ int main(int argc, char** argv) {
            "[EEW #1] Epicenter Map URL https://jpeqtx.github.io/map/"
            "map.html?lat=35.6&lng=140.1&type=ep",
            "EEW first + map (lines 1973, 2037)");
-  expectTrue(m1.lines[0].priority == 1, "EEW urgent priority 1");
+  expectTrue(m1.lines[0].priority == 2, "EEW priority 2");
   expectTrue(m1.content_key.empty(), "EEW key empty without hints");
   // Canonical cross-path identity needs no hints: origin minute +
   // epicenter code (千葉県北東部 = ep340) subject, magnitude and
@@ -128,13 +133,13 @@ int main(int argc, char** argv) {
   unk.maxScale = 30;
   unk.depthVeryShallow = true;
   expectEq(lines(r.renderEew(unk, opt)),
-           "[EEW #1] (untranslated) | M:? | I:3 | D:Very shallow",
+           "[EEW #1] 存在しない震源名 | M:? | I:3 | D:Very shallow",
            "EEW unknown name/M, very shallow");
   unk.magnitudeOver10 = true;
   unk.depthVeryShallow = false;
   unk.depthOver500 = true;
   expectEq(lines(r.renderEew(unk, opt)),
-           "[EEW #1] (untranslated) | M:>10.0 | I:3 | D:>500km",
+           "[EEW #1] 存在しない震源名 | M:>10.0 | I:3 | D:>500km",
            "EEW M>10 D>500");
 
   // Test marking: every line prefixed, flag set for splitter.
@@ -142,7 +147,7 @@ int main(int argc, char** argv) {
   test_opt.is_test = true;
   auto tm = r.renderEew(unk, test_opt);
   expectTrue(tm.is_test, "test flag");
-  expectEq(lines(tm), "[[TEST]] [EEW #1] (untranslated) | M:>10.0 | I:3 | D:>500km",
+  expectEq(lines(tm), "[[TEST]] [EEW #1] 存在しない震源名 | M:>10.0 | I:3 | D:>500km",
            "test prefix on line");
   {
     std::vector<std::string> long_lines = {std::string(300, 'x')};
@@ -242,8 +247,8 @@ int main(int argc, char** argv) {
            "[WX] Warning Info URL https://www.jma.go.jp/bosai/warning/"
            "#area_type=offices&area_code=130000",
            "weather level 3 form");
-  expectTrue(wx.lines[0].priority == 5 && wx.lines[1].priority == 13,
-             "weather header/body priorities 5/13");
+  expectTrue(wx.lines[0].priority == 5 && wx.lines[1].priority == 5,
+             "weather header/body priorities 5/5");
   // Upgrade 03 -> 33 (lines 4211-4252): same English name, so the
   // old level is found by name: U/G tag, L:3->5, EMERGENCY.
   change.warningKinds = {{33, 1797102600, 0}};
@@ -254,7 +259,7 @@ int main(int argc, char** argv) {
            "[WX] <U/G Lv.5 EMERGENCY> Tokyo Region, TOKYO "
            "(L:3->5 Heavy Rain since 04:10)",
            "weather upgrade form");
-  expectTrue(wxu.is_update && wxu.lines[1].priority == 11,
+  expectTrue(wxu.is_update && wxu.lines[1].priority == 5,
              "weather upgrade update/priority");
   // Python quirk kept: 03 -> 43 changes the English name to
   // "Heavy Rain (Urgent)", so neither code nor name matches the old
@@ -287,8 +292,8 @@ int main(int argc, char** argv) {
   change.oldWarningKinds = {};
   expectTrue(r.renderWeatherChanges({change}, 1797108720, opt)
                      .lines[1]
-                     .text.find("(untranslated)") != std::string::npos,
-             "weather unknown area marker");
+                     .text.find("(code 999999)") != std::string::npos,
+             "weather unknown area code display");
 
   // Weather lifted / downgrade (_send_lifted_messages_if_ready 4301).
   WeatherLiftedArea lifted;
@@ -371,9 +376,9 @@ int main(int argc, char** argv) {
   vol.volcano_name_jp = "存在しない火山";
   vol.condition = VolcanoReport::Condition::kNew;
   vol.old_level = 0;
-  expectTrue(r.renderVolcano(vol, opt).lines[0].text.find("(untranslated)") !=
+  expectTrue(r.renderVolcano(vol, opt).lines[0].text.find("存在しない火山") !=
                  std::string::npos,
-             "volcano unknown name marker");
+             "volcano unknown name Japanese");
 
   // ---- typhoon (_fetch_typhoon_info summary 5635, header 5744)
   TyphoonReport ty;
@@ -460,9 +465,9 @@ int main(int argc, char** argv) {
              "river N/C drops L:n");
   river.river_name_jp = "存在しない川";
   river.pref_jp = "";
-  expectTrue(r.renderRiver(river, opt).lines[1].text.find("(untranslated)") !=
+  expectTrue(r.renderRiver(river, opt).lines[1].text.find("存在しない川") !=
                  std::string::npos,
-             "river unknown marker");
+             "river unknown name Japanese");
 
   // ---- keys: empty without hints, exact dcr form with hints
   KeyHints hints;
@@ -502,11 +507,52 @@ int main(int argc, char** argv) {
   dev.hypocenterName = "千葉県北東部";
   dev.maxScale = 40;
   expectEq(lines(degraded.renderEew(dev, opt)),
-           "[EEW #1] (untranslated) | M:? | I:4 | D:?",
+           "[EEW #1] 千葉県北東部 | M:? | I:4 | D:?",
            "degraded dict marker form");
 
   // Guard: no rendered line above may contain Japanese.
   expectTrue(!contains_japanese(lines(m1)), "guard clean EEW");
+
+
+  // ---- tornado advisory normalization (2026-12-18 screenshot)
+  {
+    std::string en; uint32_t office = 0;
+    expectTrue(weatherAreaNameEn(500000, en, office) && en == "AKITA" &&
+                   office == 50000,
+               "tornado 7-digit office code 0500000 -> AKITA");
+    expectTrue(weatherAreaNameEn(50000, en, office) && en == "AKITA",
+               "tornado office code 050000 -> AKITA");
+    expectTrue(weatherAreaNameEn(500100, en, office) &&
+                   en == "Coastal AKITA" && office == 50000,
+               "tornado 7-digit subdivision -> Coastal AKITA");
+    auto tor = renderTornadoAdvisory(500000, "2026/12/18 01:23",
+                                     "02:30", false);
+    expectEq(lines(tor),
+             "[[TORNADO ADVISORY]] 2026/12/18 01:23\n"
+             "[WX] <Lv.3> AKITA (Tornado advisory since 01:23) | "
+             "Valid until 02:30",
+             "tornado normalized form");
+    expectTrue(tor.cross.facets.size() == 1 &&
+                   tor.cross.facets[0].subject == "wx|50000|tornado" &&
+                   tor.cross.facets[0].value == "3",
+               "tornado cross identity matches Dc10 Ww22");
+    auto sight = renderTornadoAdvisory(500000, "2026/12/18 01:23",
+                                       "02:30", true);
+    expectTrue(sight.lines[1].text.find("sighting reported") !=
+                       std::string::npos &&
+                   sight.cross.facets.size() == 2,
+               "tornado sighting facet emits as update");
+    CrossArbiter arb;
+    expectTrue(arb.offer(CrossSource::kSatellite, tor.cross, false,
+                         1000).emit,
+               "tornado first arrival emits");
+    expectTrue(!arb.offer(CrossSource::kNetwork, tor.cross, false,
+                          1001).emit,
+               "tornado JMA copy after DCR suppressed");
+    expectTrue(arb.offer(CrossSource::kNetwork, sight.cross, true,
+                         1002).emit,
+               "tornado sighting after DCR still emits");
+  }
 
   std::printf("net_render tests: %d checks, %d failures\n", g_checks,
               g_failures);

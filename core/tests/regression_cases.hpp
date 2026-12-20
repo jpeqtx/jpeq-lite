@@ -25,7 +25,7 @@ inline std::vector<RegressionCase> regression_cases() {
     s.regions = {int64_t(57), int64_t(58)};
     s.has_regions = true;
     s.notice = int64_t(201);
-    cases.push_back({"DC1-EEW", s, {"[EEW] 2026/12/13 05:35|Off the west Coast of Sakhalin|M:6.5|I:5+|D:40km|HOKKAIDO|TOHOKU Region"}});
+    cases.push_back({"DC1-EEW", s, {"[EEW] 2026/12/13 05:35 | Off the west Coast of Sakhalin | M:6.5 | I:5+ | D:40km | HOKKAIDO | TOHOKU Region"}});
   }
   {
     jpeq_lite::Spec s;
@@ -211,7 +211,7 @@ inline std::vector<RegressionCase> regression_cases() {
     s.time = "2026/12/13 05:35";
     s.warning = int64_t(22);
     s.region = int64_t(5100);
-    cases.push_back({"DC14-MARINE", s, {"[[MARINE WARNING]] 2026/12/13 05:35", "[MW] <Lv.3> Storm | Waters West of Kyushu"}});
+    cases.push_back({"DC14-MARINE", s, {"[[MARINE WARNING]] 2026/12/13 05:35", "[MW] <Lv.3> Storm: Waters West of Kyushu"}});
   }
   {
     jpeq_lite::Spec s;

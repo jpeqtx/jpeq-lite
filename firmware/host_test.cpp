@@ -106,9 +106,9 @@ int main(int argc, char** argv) {
   CHECK(dcr_dict.load(dcr_bytes.data(), dcr_bytes.size(), true, &err));
   CHECK(jpeq_dict.load(jpeq_bytes.data(), jpeq_bytes.size(), true, &err));
   CHECK(dcr_dict.entry_count() == 5104);
-  CHECK(jpeq_dict.entry_count() == 5481);
+  CHECK(jpeq_dict.entry_count() == 5485);
   CHECK(dcr_bytes.size() == 421898);  // core/data/manifest.json
-  CHECK(jpeq_bytes.size() == 464389);  // core/data/manifest.json
+  CHECK(jpeq_bytes.size() == 464599);  // core/data/manifest.json
 
   // ---- JST conversion incl. year rollover
   CHECK(jst_string(12, 8, 5, 10, kEpoch) == "2026/12/08 14:10");
@@ -162,7 +162,7 @@ int main(int argc, char** argv) {
   CHECK(item.has_value() && item->priority == jpeq_lite::priority::kUrgent);
   if (item) {
     std::printf("  eew: %s\n", item->text.c_str());
-    CHECK(item->text.rfind("[EEW] 2026/12/08 14:09|", 0) == 0);
+    CHECK(item->text.rfind("[EEW] 2026/12/08 14:09 | ", 0) == 0);
     CHECK(item->text.find("M:6.5") != std::string::npos);
     CHECK(item->text.find("I:5+") != std::string::npos);
     CHECK(item->text.find("D:40km") != std::string::npos);
@@ -300,9 +300,9 @@ int main(int argc, char** argv) {
                                         kEpoch + 780) ==
             OfferResult::kSuppressedArbiter);
     }
-    // Marine grouping 案1+案2 (2026-12-17): first reports in one
-    // frame group by kind (areas on one line, title once);
-    // a later change sends only that area individually.
+    // Marine grouping 案1+案2 (2026-12-17): areas in one frame
+    // group by kind (areas on one line, title once); a later
+    // frame sends only changed areas, grouped by kind too.
     {
       Pipeline gpipe(&dcr_dict);
       auto marine_multi = [&](int minute, uint32_t seq,
@@ -344,6 +344,22 @@ int main(int argc, char** argv) {
                                         0) == 0);
       CHECK(gpipe.last_lines()[3].rfind("[MW] Dense fog: ", 0) ==
             0);
+      // Regression 2026-12-18: area initial must not be eaten
+      // ("ff Southern Primorsky", "aters...", "oya...", "anto...").
+      // Every area segment, first after ": " and each after
+      // " | ", starts with an uppercase letter.
+      for (const auto& l : gpipe.last_lines()) {
+        if (l.rfind("[MW] ", 0) != 0) continue;
+        size_t colon = l.find(": ");
+        CHECK(colon != std::string::npos);
+        size_t seg = colon + 2;
+        while (seg < l.size()) {
+          CHECK(l[seg] >= 'A' && l[seg] <= 'Z');
+          size_t pipe = l.find(" | ", seg);
+          if (pipe == std::string::npos) break;
+          seg = pipe + 3;
+        }
+      }
       for (const auto& l : gpipe.last_lines())
         CHECK(l.size() <= 200);
       while (gpipe.pop()) {}
@@ -359,7 +375,7 @@ int main(int argc, char** argv) {
                 kEpoch + 120) == OfferResult::kQueued);
       bool saw_ug = false, saw_grouped_new = false;
       for (const auto& l : gpipe.last_lines()) {
-        if (l.find("<U/G Lv.4> Typhoon") != std::string::npos)
+        if (l.rfind("[MW] <U/G Lv.4> Typhoon: ", 0) == 0)
           saw_ug = true;
         if (l.rfind("[MW] <Lv.3> Storm: ", 0) == 0)
           saw_grouped_new = true;
@@ -372,9 +388,75 @@ int main(int argc, char** argv) {
             OfferResult::kQueued);
       bool saw_lift = false;
       for (const auto& l : gpipe.last_lines())
-        if (l.find("<LIFTED>") != std::string::npos)
-          saw_lift = true;
-      CHECK(saw_lift);
+        if (l.rfind("[MW] <LIFTED>: ", 0) == 0) saw_lift = true;
+      CHECK(saw_lift);  // lone change: same ": " form, no " | "
+      while (gpipe.pop()) {}
+      // Regression (2026-12-17 20:40 log): known regions
+      // changing kind in one frame group by kind too, not one
+      // "[MW] Dense fog | area" line per area.  Three areas
+      // change to Dense fog and two lift: title + 2 lines.
+      CHECK(gpipe.offer_satellite_frame(
+                marine_multi(24, 505,
+                             {{11, 300}, {11, 302}, {11, 303},
+                              {0, 304}, {0, 305}}),
+                kEpoch + 240) == OfferResult::kQueued);
+      CHECK(gpipe.last_lines().size() == 3);
+      CHECK(gpipe.last_lines()[0].rfind("[[MARINE WARNING]]",
+                                        0) == 0);
+      CHECK(gpipe.last_lines()[1].rfind("[MW] Dense fog: ",
+                                        0) == 0);
+      {
+        const std::string& gl = gpipe.last_lines()[1];
+        size_t seps = 0, pos = 0;
+        while ((pos = gl.find(" | ", pos)) != std::string::npos) {
+          ++seps;
+          pos += 3;
+        }
+        CHECK(seps == 2);
+      }
+      CHECK(gpipe.last_lines()[2].rfind("[MW] <LIFTED>: ", 0) ==
+            0);
+      for (const auto& l : gpipe.last_lines())
+        CHECK(l.size() <= 200);
+      while (gpipe.pop()) {}
+      // Grouped change state persists: unchanged repeat DUP,
+      // and a later multi-area upgrade groups under <U/G>.
+      CHECK(gpipe.offer_satellite_frame(
+                marine_multi(25, 506, {{11, 300}, {11, 302}}),
+                kEpoch + 300) == OfferResult::kSuppressedArbiter);
+      CHECK(gpipe.offer_satellite_frame(
+                marine_multi(26, 507, {{22, 300}, {22, 302}}),
+                kEpoch + 360) == OfferResult::kQueued);
+      CHECK(gpipe.last_lines().size() == 2);
+      CHECK(gpipe.last_lines()[1].rfind("[MW] <Lv.3> Storm: ",
+                                        0) == 0);
+      while (gpipe.pop()) {}
+      CHECK(gpipe.offer_satellite_frame(
+                marine_multi(27, 508, {{23, 300}, {23, 302}}),
+                kEpoch + 420) == OfferResult::kQueued);
+      CHECK(gpipe.last_lines().size() == 2);
+      CHECK(gpipe.last_lines()[1].rfind(
+                "[MW] <U/G Lv.4> Typhoon: ", 0) == 0);
+      while (gpipe.pop()) {}
+      // Same announcement batch (2026-12-18 23:35, six frames
+      // ~20 s apart, six identical titles): a further frame
+      // with the same announcement minute sends its [MW] line
+      // without repeating the title.
+      CHECK(gpipe.offer_satellite_frame(
+                marine_multi(27, 509, {{22, 307}}), kEpoch + 440) ==
+            OfferResult::kQueued);
+      CHECK(gpipe.last_lines().size() == 1);
+      CHECK(gpipe.last_lines()[0].rfind("[MW] <Lv.3> Storm: ",
+                                        0) == 0);
+      while (gpipe.pop()) {}
+      // Next announcement minute: title sends again.
+      CHECK(gpipe.offer_satellite_frame(
+                marine_multi(28, 510, {{22, 308}}), kEpoch + 460) ==
+            OfferResult::kQueued);
+      CHECK(gpipe.last_lines().size() == 2);
+      CHECK(gpipe.last_lines()[0].rfind("[[MARINE WARNING]]",
+                                        0) == 0);
+      while (gpipe.pop()) {}
     }
     // Priority ranks (2026-12-17, YNGMT): EEW (2, interrupt)
     // first, then tsunami (3), EQ (4), marine (5).
@@ -486,6 +568,77 @@ int main(int argc, char** argv) {
   CHECK(item.has_value() && item->priority == jpeq_lite::priority::kJalert);
   if (item) std::printf("  j-alert: %s\n", item->text.c_str());
   while (pipe.pop()) {}
+
+  // ---- MT44 L-ALERT provider 1 (FMMC) is priority 1, not 7
+  // (2026-12-20: provider 1 was missing from satellite_priority,
+  // so L-ALERT queued at kNormalOther with no interrupt).
+  // A1=1 alert form must also carry no [[TEST]] prefix.
+  {
+    Builder la;
+    la.put(0, 8, 0x9A).put(8, 6, 44)
+      .put(24, 2, 1).put(26, 9, 111).put(35, 5, 1)  // alert, JP, FMMC
+      .put(40, 7, 74).put(47, 2, 2)                 // rainfall, moderate
+      .put(214, 6, 1);                              // Vn
+    CHECK(dcr::parseLine(dcr1_line(la, 44, 5, kEpoch + 300, 57, 0), f));
+    CHECK(pipe.offer_satellite_frame(f, kEpoch + 300) ==
+          OfferResult::kQueued);
+    item = pipe.pop();
+    CHECK(item.has_value() &&
+          item->priority == jpeq_lite::priority::kJalert);
+    CHECK(item.has_value() &&
+          item->text.find("<<L-ALERT>>") != std::string::npos);
+    CHECK(item.has_value() &&
+          item->text.find("[[TEST]]") == std::string::npos);
+    if (item) std::printf("  l-alert: %s\n", item->text.c_str());
+    while (pipe.pop()) {}
+  }
+  // Provider 4 L-ALERT form keeps priority 1 as before.
+  {
+    Builder la4;
+    la4.put(0, 8, 0x9A).put(8, 6, 44)
+      .put(24, 2, 1).put(26, 9, 111).put(35, 5, 4)
+      .put(40, 7, 74).put(47, 2, 2).put(214, 6, 1);
+    CHECK(dcr::parseLine(dcr1_line(la4, 44, 6, kEpoch + 400, 57, 0), f));
+    CHECK(pipe.offer_satellite_frame(f, kEpoch + 400) ==
+          OfferResult::kQueued);
+    item = pipe.pop();
+    CHECK(item.has_value() &&
+          item->priority == jpeq_lite::priority::kJalert);
+    while (pipe.pop()) {}
+  }
+  // Genuine L-ALERT test telegram (A1=0, provider 1, hazard
+  // set, Ehime 2026-12-18 form) still sends, marked [[TEST]].
+  {
+    Builder lt;
+    lt.put(0, 8, 0x9A).put(8, 6, 44)
+      .put(24, 2, 0).put(26, 9, 111).put(35, 5, 1)  // test, JP, FMMC
+      .put(40, 7, 74).put(47, 2, 1)
+      .put(146, 16, 38201).put(214, 6, 1);  // EX1 municipality
+    CHECK(dcr::parseLine(dcr1_line(lt, 44, 7, kEpoch + 500, 57, 0), f));
+    CHECK(pipe.offer_satellite_frame(f, kEpoch + 500) ==
+          OfferResult::kQueued);
+    item = pipe.pop();
+    CHECK(item.has_value() &&
+          item->text.find("[[TEST]] <<L-ALERT>>") != std::string::npos);
+    while (pipe.pop()) {}
+  }
+  // ---- Null DCX is not a TEST telegram (2026-12-19 16:21
+  // raw C6B2E40DE0...: A1=0, A2=111, A3=0, A4=0, Vn=0, all
+  // other fields zero).  It went out as 9 lines of
+  // [[TEST]] [[LOCAL GOVERNMENT INFO]]; now suppressed.
+  {
+    Builder null_dcx;
+    null_dcx.put(0, 8, 0x9A).put(8, 6, 44)
+      .put(24, 2, 0).put(26, 9, 111).put(35, 5, 0)
+      .put(40, 7, 0).put(214, 6, 0);
+    dcr::Mt44 nm;
+    CHECK(dcr::decodeMt44(null_dcx.b, nm) && nm.empty && nm.test);
+    CHECK(dcr::parseLine(
+        dcr1_line(null_dcx, 44, 8, kEpoch + 600, 57, 0), f));
+    CHECK(pipe.offer_satellite_frame(f, kEpoch + 600) ==
+          OfferResult::kEmpty);
+    CHECK(!pipe.pop().has_value());
+  }
 
   // ---- net: EEW parse + gate (duplicate dropped, cancel always sent)
   const char* eew_json =
@@ -720,7 +873,7 @@ int main(int argc, char** argv) {
     CHECK(specs.size() == 1 && specs[0].regions.size() == 2 &&
           specs[0].regions[0] == 1 && specs[0].regions[1] == 80);
     auto lines = renderer.render(specs[0]);
-    CHECK(lines[0].find("Central Hokkaido|Other Prefectural") !=
+    CHECK(lines[0].find("Central Hokkaido | Other Prefectural") !=
           std::string::npos);
     // Dc12: At 9/1 00:30 UTC, Bt 8/31 21:00 UTC (previous month),
     // Dt=3 forecast, Du=72, W1=0 unknown, W2=55 gust.
@@ -770,6 +923,28 @@ int main(int argc, char** argv) {
       saw_muni = saw_muni ||
                  l.find("Sapporo City") != std::string::npos;
     CHECK(saw_muni);
+    // 2026-12-18 test-telegram audit: A6/A8/A9/A12-A18/EX2-EX7
+    // carried through and rendered; A10 code 0 = edition #1.
+    dcr::Mt44 lm;
+    lm.a1 = 0; lm.a2 = 111; lm.a3 = 1; lm.a4 = 74; lm.a5 = 1;
+    lm.a6 = 1; lm.a7 = 500; lm.a8 = 2; lm.a9 = 1; lm.a10 = 0;
+    lm.a12 = 40000; lm.a13 = 90000; lm.a14 = 10; lm.a15 = 8;
+    lm.a16 = 32; lm.a17 = 0; lm.a18 = 123;
+    lm.ex1 = 38201; lm.ex2 = 1; lm.ex3 = 80000; lm.ex4 = 40000;
+    lm.ex5 = 9; lm.ex6 = 7; lm.ex7 = 64; lm.vn = 1; lm.test = true;
+    auto lspec = spec_from_mt44(lm, kEpoch);
+    lines = renderer.render(lspec);
+    auto has = [&](const char* sub) {
+      for (auto& l : lines) if (l.find(sub) != std::string::npos) return true;
+      return false;
+    };
+    CHECK(has("Instruction library version #1"));
+    CHECK(has("Next week"));
+    CHECK(has("Hazard duration:"));
+    CHECK(has("Instruction library type:"));
+    CHECK(has("Target ellipse: centre"));
+    CHECK(has("Specific settings:"));
+    CHECK(has("Additional area:"));
   }
 
   // ---- testall (2026-12-14): every pattern through the real
@@ -873,6 +1048,9 @@ int main(int argc, char** argv) {
         CHECK(joined.rfind("[[TEST]] [[SCH_TX]] ", 0) == 0);
         CHECK(joined.find("|LoRa:") != std::string::npos);
       }
+      if (patterns[i].name == "DC14-MARINE")
+        CHECK(joined.find("[MW] <Lv.3> Storm: ") !=
+              std::string::npos);
       if (patterns[i].name == "DC12-TYPHOON")
         CHECK(joined.find("EXAMPLE|") != std::string::npos);
       if (patterns[i].name == "NET-TYPHOON")

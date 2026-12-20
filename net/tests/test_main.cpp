@@ -98,7 +98,7 @@ static const char* kWolfxEew = R"JSON({
 static void testWolfxParse() {
   CHECK(classifyWolfxFrame(R"({"type":"heartbeat"})") == WolfxKind::kHeartbeat);
   CHECK(classifyWolfxFrame(kWolfxEew) == WolfxKind::kEew);
-  CHECK(classifyWolfxFrame(R"({"type":"jma_eq"})") == WolfxKind::kEq);
+  CHECK(classifyWolfxFrame(R"({"type":"jma_eq"})") == WolfxKind::kOther);  // no such Wolfx type
   CHECK(classifyWolfxFrame("junk") == WolfxKind::kMalformed);
   auto ev = parseWolfxEew(kWolfxEew);
   CHECK(ev && ev->code == 562 && ev->maxScale == 45);
@@ -311,6 +311,9 @@ static void testSendQueue() {
   CHECK(normalPriorityForText("[[TYPHOON INFO]] x") == 6);
   CHECK(normalPriorityForText("[[RIVER FLOOD]] x") == 6);
   CHECK(normalPriorityForText("[VOLCANO] x") == 6);
+  CHECK(normalPriorityForText("[[MEGAQUAKE INFO]] x") == 4);
+  CHECK(normalPriorityForText("[AFTERSHOCK] x") == 4);
+  CHECK(normalPriorityForText("[NANKAI TROUGH] x") == 4);
   CHECK(normalPriorityForText("hello") == 7);
   CHECK(normalPriorityForText("[[SCH_TX]] x") == 8);
   CHECK(priority::weatherBody(5) == 5);

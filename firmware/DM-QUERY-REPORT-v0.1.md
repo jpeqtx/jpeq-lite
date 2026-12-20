@@ -10,7 +10,7 @@ v4.0候補でもDM形式は同一。
 
 予備機は WiFi 接続済み。証拠: TFTスクリーンショット
 （`jpeqlite-shot-dm-20261213.png`）状態行
-「WiFi:OK 192.168.x.x LoRa:OK」、時計はNTP同期済み時刻表示。
+「WiFi:OK 192.168.10.111 LoRa:OK」、時計はNTP同期済み時刻表示。
 `wifi_config.h` はSurfaceの他スケッチフォルダに設定済みのものが
 あり、JPEQLITEフォルダへコピーして再コンパイル・書き込みした。
 値は読んでいない。

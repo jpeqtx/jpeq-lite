@@ -49,12 +49,11 @@ std::string replace_all(std::string s, std::string_view from,
 
 std::string num(int64_t v) { return std::to_string(v); }
 
-// Python _val(): missing -> "(key missing)"; Japanese free text ->
-// visible omission marker (Dc4 headline bypasses this).
+// Missing -> "(key missing)"; Japanese free text flows as-is
+// (2026-12-20, YNGMT: unknown words go out in Japanese rather
+// than being omitted or machine-translated with delay).
 std::string val(const std::optional<std::string>& v, const char* key) {
   if (!v) return std::string("(") + key + " missing)";
-  if (contains_japanese(*v))
-    return "(Japanese free text omitted: undefined format)";
   return *v;
 }
 std::string val_num(const std::optional<int64_t>& v, const char* key) {
@@ -104,7 +103,7 @@ std::string guard_english_text(std::string_view text, bool allow_japanese) {
   while (i < head.size()) {
     uint32_t cp = 0;
     size_t n = decode_utf8(head.substr(i), &cp);
-    bool bad = (n == 0) || is_japanese_cp(cp);
+    bool bad = (n == 0);  // Japanese flows as-is; invalid bytes marked
     if (bad) {
       if (!in_run) out += "(untranslated)";
       in_run = true;
@@ -302,7 +301,7 @@ std::vector<std::string> split_for_transport(
 std::string Renderer::field_label(std::string_view section) const {
   if (dict_) {
     if (auto e = dict_->find("mt43_field_label", section)) {
-      if (!e->en_null && !e->en.empty() && !contains_japanese(e->en))
+      if (!e->en_null && !e->en.empty())
         return std::string(e->en);
     }
   }
@@ -327,7 +326,7 @@ std::string Renderer::en_str(std::string_view section,
   std::optional<EntryView> entry;
   if (dict_) entry = dict_->find(section, *code);
   if (!entry) return unknown(*code, section, label);
-  if (entry->en_null || entry->en.empty() || contains_japanese(entry->en))
+  if (entry->en_null || entry->en.empty())
     return unknown(*code, section, label);
   std::string text(entry->en);
   if (entry->status == kStatusReserved || text == "Reserved") {
@@ -348,7 +347,7 @@ std::string Renderer::phrase(std::string_view section, std::string_view key,
                              std::string_view fallback) const {
   if (dict_) {
     if (auto e = dict_->find(section, key)) {
-      if (!e->en_null && !e->en.empty() && !contains_japanese(e->en))
+      if (!e->en_null && !e->en.empty())
         return std::string(e->en);
     }
   }
@@ -359,11 +358,11 @@ std::string Renderer::municipality(std::optional<int64_t> code) const {
   if (!code) return "(Municipality missing)";
   if (dict_) {
     if (auto e = dict_->find("municipality", *code)) {
-      if (!e->en_null && !e->en.empty() && !contains_japanese(e->en))
+      if (!e->en_null && !e->en.empty())
         return std::string(e->en);
     }
     if (auto e = dict_->municipality_by_standard_code(*code)) {
-      if (!e->en_null && !e->en.empty() && !contains_japanese(e->en))
+      if (!e->en_null && !e->en.empty())
         return std::string(e->en);
     }
   }
@@ -376,7 +375,7 @@ std::string Renderer::provider(std::optional<int64_t> country,
   if (dict_ && country) {
     std::string key = "dcx_provider/" + num(*country) + "/" + num(*code);
     if (auto e = dict_->find_key(key)) {
-      if (!e->en_null && !e->en.empty() && !contains_japanese(e->en)) {
+      if (!e->en_null && !e->en.empty()) {
         std::string text(e->en);
         if (text == "Reserved") return "Reserved (code " + num(*code) + ")";
         return text;
@@ -445,11 +444,20 @@ std::vector<std::string> Renderer::mt44_extras(
     const Spec& s, std::string_view heading) const {
   std::vector<std::string> lines;
   std::string h(heading);
+  if (s.a9) {
+    lines.push_back(h + " Instruction library type: " +
+                    en("dcx_library_type", s.a9,
+                       std::string_view("Library type")));
+  }
   if (s.library_version) {
+    // A10 code 0 = edition #1 (dcx_library_version): display edition.
     std::string frame = phrase("dcx_phrase", "library_version_frame",
                                "Instruction library version {version}");
-    lines.push_back(h + " " + replace_all(frame, "{version}",
-                                          num(*s.library_version)));
+    std::string ver = en("dcx_library_version", s.library_version,
+                         std::string_view("Library version"));
+    if (ver.rfind("(code", 0) == 0 || ver.find("missing") != std::string::npos)
+      ver = "#" + num(*s.library_version + 1);
+    lines.push_back(h + " " + replace_all(frame, "{version}", ver));
   }
   std::optional<int64_t> onset = s.onset_code ? s.onset_code : s.a7;
   if (onset) {
@@ -461,9 +469,46 @@ std::vector<std::string> Renderer::mt44_extras(
     } else if (*onset == 0) {
       lines.push_back(h + " Expected onset time (code 0)");
     } else {
+      std::string week = s.a6 ? (" (" + en("dcx_onset_week", s.a6,
+          std::string_view("Onset week")) + " week)") : "";
       lines.push_back(h + " Expected onset: " + num(*onset) +
-                      " min into week");
+                      " min into week" + week);
     }
+  }
+  if (s.a8) {
+    lines.push_back(h + " Hazard duration: " +
+                    en("dcx_duration", s.a8, std::string_view("Duration")));
+  }
+  if ((s.a12 && *s.a12) || (s.a13 && *s.a13) || (s.a14 && *s.a14) || (s.a15 && *s.a15) || (s.a16 && *s.a16)) {
+    char buf[256];
+    double lat = s.a12 ? (*s.a12 * 180.0 / 65535.0 - 90.0) : 0;
+    double lon = s.a13 ? (*s.a13 * 360.0 / 131071.0 - 180.0) : 0;
+    std::snprintf(buf, sizeof(buf),
+        "Target ellipse: centre %.5f, %.5f | semi-major %s | semi-minor %s | azimuth %.2f deg",
+        lat, lon,
+        en("dcx_ellipse_axis_radius", s.a14, std::string_view("Radius")).c_str(),
+        en("dcx_ellipse_axis_radius", s.a15, std::string_view("Radius")).c_str(),
+        -90.0 + 180.0 * (s.a16 ? *s.a16 : 0) / 64.0);
+    lines.push_back(h + " " + buf);
+  }
+  if (s.a18 && *s.a18) {
+    lines.push_back(h + " Specific settings: " +
+        en("dcx_specific_settings_type", s.a17,
+           std::string_view("Specific settings")) +
+        " (code " + num(s.a18 ? *s.a18 : 0) + ")");
+  }
+  if ((s.ex3 && *s.ex3) || (s.ex4 && *s.ex4) || (s.ex5 && *s.ex5) || (s.ex6 && *s.ex6) || (s.ex7 && *s.ex7)) {
+    char buf[320];
+    std::snprintf(buf, sizeof(buf),
+        "Additional area: %s | ellipse centre %.5f, %.5f | semi-major %s | semi-minor %s | azimuth %.2f deg",
+        en("dcx_evacuate_direction", s.ex2,
+           std::string_view("Evacuate direction")).c_str(),
+-90.0 + 180.0 * (s.ex3 ? *s.ex3 : 0) / 131071.0,
+        45.0 + 180.0 * (s.ex4 ? *s.ex4 : 0) / 131071.0,
+        en("dcx_ellipse_axis_radius", s.ex5, std::string_view("Radius")).c_str(),
+        en("dcx_ellipse_axis_radius", s.ex6, std::string_view("Radius")).c_str(),
+        -90.0 + 180.0 * (s.ex7 ? *s.ex7 : 0) / 128.0);
+    lines.push_back(h + " " + buf);
   }
   if (s.hazard_detail || s.b4_bits) {
     int64_t bits = s.b4_bits ? *s.b4_bits : *s.hazard_detail;
@@ -534,7 +579,7 @@ std::vector<std::string> mt43_eew(const Ctx& c) {
   if (s.has_regions) {
     for (int64_t code : s.regions) {
       if (code == 0) continue;
-      if (any) region_text += "|";
+      if (any) region_text += " | ";
       region_text += c.r.en("eew_region", code);
       any = true;
     }
@@ -552,13 +597,14 @@ std::vector<std::string> mt43_eew(const Ctx& c) {
         "mt43_phrase", "assumptive_hypocenter",
         "Assumptive hypocenter (fixed values; depth and magnitude "
         "not determined)");
-    body = "[EEW] " + val(s.time, "time") + "|" +
-           c.r.en("epicenter", s.epicenter) + "|" + detail + "|I:" +
-           intensity + "|" + region_text;
+    // Separator unified with network EEW (2026-12-19): " | ".
+    body = "[EEW] " + val(s.time, "time") + " | " +
+           c.r.en("epicenter", s.epicenter) + " | " + detail + " | I:" +
+           intensity + " | " + region_text;
   } else {
-    body = "[EEW] " + val(s.time, "time") + "|" +
-           c.r.en("epicenter", s.epicenter) + "|M:" + magnitude_text(s) +
-           "|I:" + intensity + "|D:" + depth_text(s) + "|" +
+    body = "[EEW] " + val(s.time, "time") + " | " +
+           c.r.en("epicenter", s.epicenter) + " | M:" + magnitude_text(s) +
+           " | I:" + intensity + " | D:" + depth_text(s) + " | " +
            region_text;
   }
   // No second fixed line (2026-12-17, YNGMT: the Beware of
@@ -828,7 +874,7 @@ std::vector<std::string> mt43_marine(const Ctx& c) {
   const Spec& s = c.s;
   // Title line carries MARINE WARNING + time + [DCR]; content
   // lines follow the JPEQ weather syntax (2026-12-17, YNGMT):
-  // [MW] <Lv.n> <kind> | <area>, wind kinds as 3+1 levels so
+  // [MW] <Lv.n> <kind>: <area>, wind kinds as 3+1 levels so
   // the scale is graspable in English; fog/icing/swell by name.
   std::string kind;
   if (!s.warning) {
@@ -848,7 +894,7 @@ std::vector<std::string> mt43_marine(const Ctx& c) {
   }
   return {
       "[[MARINE WARNING]] " + val(s.time, "time"),
-      "[MW] " + kind + " | " + c.r.en("marine_region", s.region),
+      "[MW] " + kind + ": " + c.r.en("marine_region", s.region),
   };
 }
 
@@ -1105,12 +1151,7 @@ std::vector<std::string> Renderer::render(const Spec& s) const {
     if (s.assumptive_hypocenter) fields["assumptive_hypocenter"] = "True";
     if (s.ex11) fields["ex11"] = "True";
     if (s.final) fields["final"] = *s.final ? "True" : "False";
-    for (const auto& [k, v] : fields) {
-      if (contains_japanese(v))
-        parts.push_back(k + "=(Japanese free text omitted: undefined format)");
-      else
-        parts.push_back(k + "=" + v);
-    }
+    for (const auto& [k, v] : fields) parts.push_back(k + "=" + v);
     if (parts.empty()) parts.push_back("(message contents missing)");
     std::string joined = "[[UNKNOWN INFO]] ";
     for (size_t i = 0; i < parts.size(); ++i) {
@@ -1180,7 +1221,9 @@ std::vector<std::string> Renderer::render(const Spec& s) const {
     }
   }
 
-  if (s.vn && *s.vn != 1) {
+  // Vn=0 occurs on readable broadcast frames (and empty DCX, which is
+  // suppressed before rendering); only unknown newer versions are marked.
+  if (s.vn && *s.vn > 1) {
     std::string marking = replace_all(
         phrase("mt43_phrase", "unsupported_version",
                "[[UNSUPPORTED VERSION]] Vn={Vn}"),

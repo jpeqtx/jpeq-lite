@@ -32,15 +32,15 @@ set -eu
 
 FW_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 SKETCH="$FW_DIR/JPEQLITE"
-SURFACE="yngmt@100.x.x.x"
+SURFACE="yngmt@<tailscale-address>"
 REMOTE_DIR="Documents/Arduino/JPEQLITE"
 FQBN="esp32:esp32:XIAO_ESP32S3:PSRAM=opi"
 ssh_surface() {
-  ssh -i ~/.ssh/id_ed25519 -o IdentitiesOnly=yes \
-    -o UserKnownHostsFile=~/.ssh/known_hosts \
+  ssh -i $HOME/.ssh/id_ed25519 -o IdentitiesOnly=yes \
+    -o UserKnownHostsFile=$HOME/.ssh/known_hosts \
     -o ProxyCommand="python3 $HOME/workspace/tools/proxy_connect.py %h %p" "$@"
 }
-RSYNC_SSH="ssh -i ~/.ssh/id_ed25519 -o IdentitiesOnly=yes -o UserKnownHostsFile=~/.ssh/known_hosts -o ProxyCommand='python3 $HOME/workspace/tools/proxy_connect.py %h %p'"
+RSYNC_SSH="ssh -i $HOME/.ssh/id_ed25519 -o IdentitiesOnly=yes -o UserKnownHostsFile=$HOME/.ssh/known_hosts -o ProxyCommand='python3 $HOME/workspace/tools/proxy_connect.py %h %p'"
 
 # Files that make up the sketch (same set both sides).
 manifest_local() {

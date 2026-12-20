@@ -346,8 +346,15 @@ inline bool decodeMt44(const std::array<uint8_t, 32>& b, Mt44& m) {
   for (int i = 0; i < 68; ++i)
     if (gi(b, 146 + i, 1)) m.ex11[i / 8] |= static_cast<uint8_t>(0x80 >> (i % 8));
   m.vn = gi(b, 214, 6);
-  m.empty = (m.a1 == 0 && m.a2 == 0 && m.a3 == 0 && m.a4 == 0 && m.vn == 0 &&
-             m.ex9 == 0);
+  // Null DCX as actually broadcast carries A2=111 (Japan)
+  // with every other CAMF/EM field zero and Vn=0
+  // (2026-12-19 16:21 raw C6B2E40DE0...).  Requiring
+  // A2==0 missed it and it was sent as a TEST telegram.
+  m.empty = (m.a1 == 0 && m.a3 == 0 && m.a4 == 0 && m.vn == 0 &&
+             m.a5 == 0 && m.a6 == 0 && m.a7 == 0 && m.a8 == 0 &&
+             m.a9 == 0 && m.a10 == 0 && m.a11 == 0 && m.a12 == 0 &&
+             m.a13 == 0 && m.a14 == 0 && m.a15 == 0 && m.a16 == 0 &&
+             m.a17 == 0 && m.a18 == 0 && m.ex9 == 0);
   m.test = (m.a1 == 0) || m.a4 == 13 || m.a4 == 113 ||
            (m.a2 == 111 && (m.a11 == 126 || m.a11 == 136));
   return true;

@@ -76,9 +76,9 @@ static Builder mt43(int rc, int dc, int mo, int d, int h, int mi, int it) {
 
 // Dc1 EEW: origin 12/8 05:09 UTC, ep340, ma61, ul7 (5+).
 static dcr::Frame eew_frame(int ma, int ul, int it, uint32_t seq,
-                            int64_t epoch) {
+                            int64_t epoch, int ot_minute = 9) {
   Builder bd = mt43(1, 1, 12, 8, 5, 10, it);
-  bd.put(80, 5, 8).put(85, 5, 5).put(90, 6, 9)
+  bd.put(80, 5, 8).put(85, 5, 5).put(90, 6, ot_minute)
     .put(96, 9, 40).put(105, 7, ma).put(112, 10, 340)
     .put(122, 4, 0).put(126, 4, ul);
   return frame_of(bd, seq, epoch);
@@ -587,6 +587,140 @@ int main(int argc, char** argv) {
     CHECK(pipe.offer_satellite_frame(
               typhoon_frame(1, 0, 4, kT0 + 180, 3, 48), kT0 + 180) !=
           OfferResult::kQueued);
+  }
+
+  // ===== Origin-minute alias (2026-12-18 real duplicates):
+  // P2P EEW origin 21:54 vs DCR EEW origin 21:55, same
+  // epicenter/M/I -- both sent.  P2P EQ 21:50 vs Wolfx EQ
+  // 21:49, same epicenter/M/I -- both sent. =====
+  {
+    Pipeline pipe(&dcr_dict, &jpeq_dict);
+    EewEvent ev;
+    ev.code = 556;
+    ev.eventId = "eew-alias";
+    ev.serial = 1;
+    ev.hypocenterName = "千葉県北東部";
+    ev.magnitude = 6.1;
+    ev.maxScale = 50;
+    ev.originTimeKey = "2026/12/08 14:09:00";
+    ev.originTimeDisplay = "2026/12/08 14:09";
+    CHECK(pipe.offer_network_eew(ev, opt, kT0) == OfferResult::kQueued);
+    drain(pipe);
+    // Satellite copy, origin minute +1 (05:10 UTC): suppressed.
+    CHECK(pipe.offer_satellite_frame(eew_frame(61, 7, 0, 1, kT0 + 10, 10),
+                                     kT0 + 10) ==
+          OfferResult::kSuppressedArbiter);
+    // Satellite revision (magnitude changed), minute +1: sends.
+    CHECK(pipe.offer_satellite_frame(eew_frame(65, 7, 0, 2, kT0 + 30, 10),
+                                     kT0 + 30) == OfferResult::kQueued);
+    drain(pipe);
+  }
+  {
+    // Satellite first, network serial 1 one minute earlier:
+    // suppressed; serial 2 (update, same values): sends.
+    Pipeline pipe(&dcr_dict, &jpeq_dict);
+    CHECK(pipe.offer_satellite_frame(eew_frame(61, 7, 0, 1, kT0, 10),
+                                     kT0) == OfferResult::kQueued);
+    drain(pipe);
+    EewEvent ev;
+    ev.code = 556;
+    ev.eventId = "eew-alias2";
+    ev.serial = 1;
+    ev.hypocenterName = "千葉県北東部";
+    ev.magnitude = 6.1;
+    ev.maxScale = 50;
+    ev.originTimeKey = "2026/12/08 14:09:00";
+    CHECK(pipe.offer_network_eew(ev, opt, kT0 + 10) ==
+          OfferResult::kSuppressedArbiter);
+    ev.serial = 2;
+    CHECK(pipe.offer_network_eew(ev, opt, kT0 + 30) ==
+          OfferResult::kQueued);
+    drain(pipe);
+  }
+  {
+    // EQ WFX/P2P: P2P final 21:50 first, Wolfx final 21:49
+    // same epicenter/M/I: suppressed.  Reverse order too.
+    const char* kP2pAmakusa = R"JSON({
+      "code": 551, "_id": "eq-amakusa",
+      "earthquake": {"time": "2026/12/18 21:50:00", "maxScale": 20,
+        "domesticTsunami": "None",
+        "hypocenter": {"name": "熊本県天草・芦北地方",
+                       "magnitude": 2.8, "depth": 10,
+                       "latitude": 32.4, "longitude": 130.5}},
+      "points": [{"pref": "熊本県", "addr": "八代市", "scale": 20}]
+    })JSON";
+    const char* kWolfxAmakusa = R"JSON({
+      "No1": {"EventID": "20261218214900",
+              "time_full": "2026/12/18 21:49:00",
+              "location": "熊本県天草・芦北地方",
+              "magnitude": "2.8", "shindo": "2", "depth": "10km",
+              "latitude": "32.4", "longitude": "130.5",
+              "info": "津波の心配はありません"}
+    })JSON";
+    Pipeline pipe(&dcr_dict, &jpeq_dict);
+    auto p2p = parseP2pQuakeEq(kP2pAmakusa);
+    CHECK(p2p.has_value());
+    CHECK(pipe.offer_network_message(
+              pipe.net_renderer().renderEq(p2p->report, opt), kT0) ==
+          OfferResult::kQueued);
+    drain(pipe);
+    auto wolfx = parseWolfxEqList(kWolfxAmakusa);
+    CHECK(wolfx.size() == 1);
+    CHECK(pipe.offer_network_message(
+              pipe.net_renderer().renderEq(wolfx[0].report, opt),
+              kT0 + 60) == OfferResult::kSuppressedArbiter);
+    Pipeline pipe2(&dcr_dict, &jpeq_dict);
+    CHECK(pipe2.offer_network_message(
+              pipe2.net_renderer().renderEq(wolfx[0].report, opt),
+              kT0) == OfferResult::kQueued);
+    drain(pipe2);
+    CHECK(pipe2.offer_network_message(
+              pipe2.net_renderer().renderEq(p2p->report, opt),
+              kT0 + 60) == OfferResult::kSuppressedArbiter);
+    // Distinct quake 10 minutes later, same epicenter/M/I: sends.
+    auto later = parseP2pQuakeEq(
+        std::string(kP2pAmakusa).replace(
+            std::string(kP2pAmakusa).find("21:50"), 5, "22:00"));
+    CHECK(later.has_value());
+    CHECK(pipe.offer_network_message(
+              pipe.net_renderer().renderEq(later->report, opt),
+              kT0 + 600) == OfferResult::kQueued);
+    drain(pipe);
+  }
+
+  // ===== Internal category separation (2026-12-19): EEW, EQ and
+  // tsunami of the same event are separate packets/subjects.
+  // None suppresses another; a duplicate tsunami does not stop
+  // a changed EQ, and priority ranks stay tsunami < EQ.
+  {
+    Pipeline pipe(&dcr_dict, &jpeq_dict);
+    CHECK(pipe.offer_satellite_frame(eew_frame(61, 7, 0, 1, kT0), kT0) ==
+          OfferResult::kQueued);
+    drain(pipe);
+    CHECK(pipe.offer_satellite_frame(eq_hypo_frame(340, 61, 0, 2, kT0 + 60),
+                                     kT0 + 60) == OfferResult::kQueued);
+    drain(pipe);
+    CHECK(pipe.offer_satellite_frame(
+              tsunami_frame(3, {100}, 0, 3, kT0 + 120), kT0 + 120) ==
+          OfferResult::kQueued);
+    drain(pipe);
+    // Same tsunami again (new frame, same state): suppressed.
+    CHECK(pipe.offer_satellite_frame(
+              tsunami_frame(3, {100}, 0, 4, kT0 + 180), kT0 + 180) !=
+          OfferResult::kQueued);
+    // Changed EQ magnitude after that: still sends.
+    CHECK(pipe.offer_satellite_frame(eq_hypo_frame(340, 65, 1, 5, kT0 + 240),
+                                     kT0 + 240) == OfferResult::kQueued);
+    drain(pipe);
+    CHECK(normalPriorityForText("[[NW PACIFIC TSUNAMI]] x") ==
+          priority::kTsunami);
+    CHECK(normalPriorityForText("[NW PACIFIC TSUNAMI] x") ==
+          priority::kTsunami);
+    CHECK(normalPriorityForText("[U/G: TSUNAMI WARNING] x") ==
+          priority::kTsunami);
+    CHECK(normalPriorityForText("[EEW] x") == priority::kEew);
+    CHECK(normalPriorityForText("<<L-ALERT>> x") == priority::kJalert);
+    CHECK(priority::kTsunami < priority::kNormalEq);
   }
 
   // ===== Satellite repeat cycles: once =====

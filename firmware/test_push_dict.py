@@ -92,7 +92,7 @@ class FakeDevice:
             self.out.append("JPEQLITE 0.2.1 boot")
             self.out.append(f"dictionary gen {self.active}: 5104 entries, "
                             f"{len(DCR)} bytes")
-            self.out.append(f"jpeq dictionary gen {self.active}: 5481 "
+            self.out.append(f"jpeq dictionary gen {self.active}: 5485 "
                             f"entries, {len(JPEQ)} bytes")
             self.out.append("commands: lat / txstat / ...")
         elif tok[:2] == ["dict", "abort"]:

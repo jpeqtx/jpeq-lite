@@ -39,10 +39,6 @@ bool containsJapanese(const std::string& s) {
   return false;
 }
 
-bool isEnglishValue(const std::string& s) {
-  return !s.empty() && !containsJapanese(s);
-}
-
 std::string fmt(const char* f, double v) {
   char buf[64];
   std::snprintf(buf, sizeof(buf), f, v);
@@ -350,6 +346,76 @@ bool weatherAreaEn(uint32_t area_code, const char** en, uint32_t* url_code) {
   return false;
 }
 
+bool weatherAreaNameEn(uint32_t area_code, std::string& en,
+                       uint32_t& office_code) {
+  // 7-digit standard-area form carries a trailing zero digit
+  // (0500000, 0500100); the monitored table is 5/6-digit.
+  uint32_t code = area_code;
+  // Numeric parsing drops the leading zero (0500000 -> 500000),
+  // so also try code/10 when the exact code is not in the table.
+  if (code >= 100000 && code % 10 == 0) {
+    const char* probe = nullptr;
+    uint32_t probe_office = 0;
+    bool exact = weatherAreaEn(code, &probe, &probe_office);
+    bool office_exact = false;
+    for (const auto& a : kWeatherAreas)
+      if (a.url_code == code) office_exact = true;
+    if (!exact && !office_exact) code /= 10;
+  }
+  const char* sub = nullptr;
+  if (weatherAreaEn(code, &sub, &office_code) && sub) {
+    en = sub;
+    return true;
+  }
+  // Office/prefecture code: derive the prefecture name from a
+  // subdivision of that office ("Coastal AKITA" -> "AKITA",
+  // "Soya Region, HOKKAIDO" -> "HOKKAIDO", "OSAKA" -> "OSAKA").
+  for (const auto& a : kWeatherAreas) {
+    if (a.url_code != code) continue;
+    std::string name = a.en;
+    size_t comma = name.rfind(", ");
+    size_t space = name.rfind(' ');
+    if (comma != std::string::npos) name = name.substr(comma + 2);
+    else if (space != std::string::npos) name = name.substr(space + 1);
+    en = name;
+    office_code = code;
+    return true;
+  }
+  return false;
+}
+
+NetMessage renderTornadoAdvisory(uint32_t area_code,
+                                 const std::string& when,
+                                 const std::string& valid_hhmm,
+                                 bool sighting) {
+  NetMessage msg;
+  msg.dc = 10;
+  msg.source_tag = "JMA";
+  msg.is_update = sighting;
+  std::string area_en;
+  uint32_t office = 0;
+  bool known = weatherAreaNameEn(area_code, area_en, office);
+  if (!known) {
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "(code %07u)", area_code);
+    area_en = buf;
+  }
+  std::string since = when.size() >= 16 ? when.substr(11, 5) : "";
+  std::string body = "[WX] <Lv.3> " + area_en + " (Tornado advisory";
+  if (sighting) body += ", sighting reported";
+  if (!since.empty()) body += " since " + since;
+  body += ")";
+  if (!valid_hhmm.empty()) body += " | Valid until " + valid_hhmm;
+  int prio = 5;  // weather rank; pipeline maps to queue priority
+  msg.lines = {{"[[TORNADO ADVISORY]] " + when, prio}, {body, prio}};
+  if (known && office) {
+    std::string subject = weatherSubject(office, "tornado");
+    msg.cross.add(subject, "level", "3");
+    if (sighting) msg.cross.add(subject, "sighting", "1");
+  }
+  return msg;
+}
+
 const WeatherAreaInfo* weatherAreas(std::size_t& count) {
   count = sizeof(kWeatherAreas) / sizeof(kWeatherAreas[0]);
   return kWeatherAreas;
@@ -396,7 +462,7 @@ std::string directionEn(const std::string& jp) {
   };
   for (auto& d : kDirs)
     if (jp == d.first) return d.second;
-  return containsJapanese(jp) ? kMarker : jp;
+  return jp;
 }
 
 std::string twoDigit(int code) {
@@ -425,14 +491,14 @@ std::optional<std::string> NetRenderer::dictEn(const char* section,
   auto e = dict_->find_key(std::string(section) + "/" + key);
   if (!e || e->en_null) return std::nullopt;
   std::string en(e->en);
-  if (!isEnglishValue(en)) return std::nullopt;
-  return en;
+  if (en.empty()) return std::nullopt;
+  return en;  // Japanese value flows as-is
 }
 
 std::string NetRenderer::prefEn(const std::string& pref_jp) const {
   if (pref_jp.empty()) return "";
   if (auto en = dictEn("pref", pref_jp)) return *en;
-  return containsJapanese(pref_jp) ? kMarker : pref_jp;  // line 921
+  return pref_jp;  // unknown: Japanese as-is
 }
 
 std::string NetRenderer::epicenterEn(const std::string& name_jp) const {
@@ -442,6 +508,13 @@ std::string NetRenderer::epicenterEn(const std::string& name_jp) const {
 std::string NetRenderer::epicenterEnDepth(const std::string& name_jp,
                                           int depth) const {
   if (name_jp.empty()) return "";
+  // Wolfx jma_eqlist uses "震源 調査中" for a preliminary report whose
+  // hypocenter is not yet determined (2026-12-18 21:55, sent as
+  // "(untranslated)").  Fixed form, matching the P2P empty-name
+  // rendering; also registered in jpeq_dict epicenter.
+  if (name_jp == "震源 調査中" || name_jp == "震源調査中" ||
+      name_jp == "調査中" || name_jp == "不明")
+    return "Undetermined";
   // normalization (line 959): English value is the answer; a
   // Japanese value is the canonical key.  The compiled dictionary
   // keeps only English values, so canonical == name in practice.
@@ -477,7 +550,7 @@ std::string NetRenderer::epicenterEnDepth(const std::string& name_jp,
     }
   }
   if (!containsJapanese(name_jp)) return name_jp;
-  return kMarker;  // line 974: unknown registered, marker sent
+  return name_jp;  // unknown: Japanese as-is, recorded for dictionary
 }
 
 std::string NetRenderer::seaAreaEn(const std::string& name_jp) const {
@@ -543,7 +616,7 @@ std::string NetRenderer::townEn(const std::string& town_jp,
   for (const char* sec : {"epicenter", "sea_area", "pref"})
     if (auto en = dictEn(sec, town_jp)) return *en;
   if (!pref_jp.empty()) return prefEn(pref_jp);  // line 1023
-  return containsJapanese(town_jp) ? kMarker : town_jp;
+  return town_jp;
 }
 
 namespace {
@@ -562,7 +635,7 @@ NamedEntry namedEntry(const Dictionary* dict, const char* section,
   auto e = dict->find_key(std::string(section) + "/" + key);
   if (!e) return out;
   out.found = true;
-  if (!e->en_null && isEnglishValue(std::string(e->en))) out.en = std::string(e->en);
+  if (!e->en_null) out.en = std::string(e->en);
   if (auto p = e->aux_get("pref")) out.pref = std::string(*p);
   if (auto c = e->aux_get("code")) {
     try { out.code = std::stoi(std::string(*c)); } catch (...) {}
@@ -612,19 +685,19 @@ std::string volcanoWarningTypeEn(const std::string& jp) {
   for (auto& t : kTypes)
     if (norm == t.first) return t.second;
   if (jp.empty()) return "";
-  return containsJapanese(jp) ? kMarker : jp;
+  return jp;
 }
 }  // namespace
 
 std::string NetRenderer::volcanoEn(const std::string& name_jp) const {
   auto entry = namedEntry(dict_, "volcano_names", name_jp);
-  return entry.en.empty() ? kMarker : entry.en;
+  return entry.en.empty() ? name_jp : entry.en;
 }
 
 std::string NetRenderer::riverEn(const std::string& name_jp,
                                  const std::string& pref_jp) const {
   auto entry = riverEntry(dict_, name_jp, pref_jp);
-  return entry.en.empty() ? kMarker : entry.en;
+  return entry.en.empty() ? name_jp : entry.en;
 }
 
 
@@ -656,9 +729,13 @@ CrossIdentity eewCrossIdentity(const EewEvent& ev) {
   if (!epoch && !ev.originTimeDisplay.empty())
     epoch = parseTimeToEpoch(ev.originTimeDisplay);
   if (epoch) {
+    // Unknown-hypocenter spellings differ per source (empty /
+    // investigating); normalize so preliminary copies collide.
+    std::string name = ev.hypocenterName;
+    if (name.find("調査中") != std::string::npos || name == "不明")
+      name.clear();
     subject = eewSubject(utcMinuteKeyFromEpoch(*epoch),
-                         epicenterCodeForName(ev.hypocenterName),
-                         ev.hypocenterName);
+                         epicenterCodeForName(name), name);
   } else if (!ev.eventId.empty()) {
     subject = "eew|net|" + ev.eventId;
   } else {
@@ -674,8 +751,12 @@ CrossIdentity eewCrossIdentity(const EewEvent& ev) {
     // Python handle_eew: same event id + serial is a duplicate,
     // a new serial is an update and sends even when magnitude /
     // intensity are unchanged.  The serial facet makes the
-    // cross arbiter see that update.
-    if (ev.serial)
+    // cross arbiter see that update -- but only from serial 2:
+    // serial 1 is the first report, equivalent to the satellite
+    // Dc1 copy (which carries no serial), so a serial facet on
+    // #1 made DCR-first -> P2P #1 emit as a duplicate
+    // (cross_dedup_test failure, 2026-12-19).
+    if (ev.serial && *ev.serial > 1)
       id.add(subject, "serial", std::to_string(*ev.serial));
   }
   return id;
@@ -842,7 +923,7 @@ std::string gradeLabel(const std::string& grade) {
   if (grade == "MajorWarning") return "MAJOR TSUNAMI WARNING";
   if (grade == "Warning") return "TSUNAMI WARNING";
   if (grade == "Advisory" || grade == "Watch") return "TSUNAMI ADVISORY";
-  return containsJapanese(grade) ? kMarker : grade;  // line 1597
+  return grade;
 }
 
 std::string tsunamiHeightEn(const std::string& value) {
@@ -990,7 +1071,7 @@ NetMessage NetRenderer::renderWeatherChanges(
     // Python skips areas outside MONITORED_AREAS (line 4243); the
     // hard rule is never silently drop, so unknown areas render
     // with the visible marker and their own code in the URL.
-    std::string child_name = known_area ? area_en : kMarker;
+    std::string child_name = known_area ? area_en : "(code " + std::to_string(change.areaCode) + ")";
     // Old levels by code and by English name (lines 4177-4185).
     auto old_level_for = [&](int code, const std::string& en) {
       for (const auto& old : change.oldWarningKinds)
@@ -1143,7 +1224,7 @@ NetMessage NetRenderer::renderWeatherLifted(
     const char* area_en = nullptr;
     uint32_t url_code = area.area_code;
     bool known = weatherAreaEn(area.area_code, &area_en, &url_code);
-    std::string child_name = known ? area_en : kMarker;
+    std::string child_name = known ? area_en : "(code " + std::to_string(area.area_code) + ")";
     std::vector<std::string> parts;
     std::string overall_tag = "LIFTED";
     for (const auto& item : area.items) {
@@ -1216,7 +1297,7 @@ NetMessage NetRenderer::renderVolcano(const VolcanoReport& v,
   msg.content_key = keys.content_key;
   msg.subject_key = keys.subject_key;
   auto entry = namedEntry(dict_, "volcano_names", v.volcano_name_jp);
-  std::string volcano_en = entry.en.empty() ? kMarker : entry.en;
+  std::string volcano_en = entry.en.empty() ? v.volcano_name_jp : entry.en;
   std::string warning_type_en = volcanoWarningTypeEn(v.warning_type_jp);
   addLine(msg, "[[VOLCANO WR]] " + v.now_display + " | " + volcano_en +
                    " | Level " + std::to_string(v.level),
@@ -1281,7 +1362,7 @@ NetMessage NetRenderer::renderVolcanoLifted(const VolcanoLifted& v,
   }
   if (!parts.empty()) {
     auto entry = namedEntry(dict_, "volcano_names", v.volcano_name_jp);
-    std::string volcano_en = entry.en.empty() ? kMarker : entry.en;
+    std::string volcano_en = entry.en.empty() ? v.volcano_name_jp : entry.en;
     addLine(msg, titleLine("[[VOLCANO WR]]", opt.now_epoch) + " | " +
                      volcano_en,
             6);
@@ -1312,7 +1393,7 @@ NetMessage NetRenderer::renderTyphoons(
   addLine(msg, "[[TYPHOON INFO]] " + now_display + " (Q.3h)", 6);  // 5744
   for (const auto& ty : tys) {
     std::string tag = ty.number.empty() ? "[TY]" : "[TY No." + ty.number + "]";
-    std::string name_en = containsJapanese(ty.name) ? kMarker : ty.name;
+    std::string name_en = ty.name;
     // Transition lines (lines 5861-5948).  Python puts the raw name
     // here (Japanese for a Japanese name); marker per hard rule.
     using T = TyphoonReport::Transition;
@@ -1398,7 +1479,7 @@ namespace {
 std::string riverLocation(const Dictionary* dict, const std::string& name_jp,
                           const std::string& pref_jp) {
   auto entry = riverEntry(dict, name_jp, pref_jp);
-  std::string river_en = entry.en.empty() ? kMarker : entry.en;
+  std::string river_en = entry.en.empty() ? name_jp : entry.en;
   return entry.pref.empty() ? river_en : river_en + ", " + entry.pref;
 }
 }  // namespace

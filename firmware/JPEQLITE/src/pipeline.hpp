@@ -219,7 +219,13 @@ class Pipeline {
   static int satellite_priority(int mt, int dc, int provider) {
     using namespace jpeq_lite::priority;
     if (mt == 44)
-      return (provider == 2 || provider == 3 || provider == 4)
+      // Provider 1 (FMMC) and 4 are L-ALERT, 2 and 3 are
+      // J-ALERT (spec_from_dcr kind assignment).  Provider 1
+      // was missing here, so real L-ALERT went out at normal
+      // priority 7 with no interrupt (2026-12-18 Ehime test
+      // telegrams, prio=7 in the send log).
+      return (provider == 1 || provider == 2 || provider == 3 ||
+              provider == 4)
                  ? kJalert
                  : kNormalOther;
     switch (dc) {
@@ -257,9 +263,15 @@ class Pipeline {
   static bool satellite_unknown_line(const std::string& line) {
     static const char* kMarkers[] = {
         "(code ", "(untranslated)", "Unknown municipality name",
-        "(Japanese free text omitted", " missing)"};
+        " missing)"};
     for (const char* m : kMarkers)
       if (line.find(m) != std::string::npos) return true;
+    // Unknown words now flow in Japanese (2026-12-20); record
+    // them for dictionary registration.  The fixed-frame
+    // "Japanese original" preservation is intentional, not unknown.
+    if (line.find("Japanese original") == std::string::npos &&
+        jpeq_lite::contains_japanese(line))
+      return true;
     return false;
   }
   // Id of the most recent telegram offered (per-telegram trace).
@@ -375,12 +387,13 @@ class Pipeline {
       int prio = satellite_priority(43, m.dc, 0);
       int queued = 0;
       if (m.dc == 14) {
-        // 案1+案2 (2026-12-17, YNGMT): first reports are grouped
-        // by kind, areas listed on one line (chunked <=200 B);
-        // thereafter only changed areas (U/G, D/G, lifted) are
-        // sent individually.  Unchanged areas were filtered
-        // above, so anything reaching here with no remembered
-        // code is a first report for that region.
+        // 案1+案2 (2026-12-17, YNGMT): areas are grouped by
+        // kind, listed on one line (chunked <=200 B); thereafter
+        // only changed areas (U/G, D/G, lifted) are sent, and
+        // changed areas of the same kind in one frame are grouped
+        // too (2026-12-17 20:40 log: known regions changing to
+        // Dense fog went out one line per area).  Unchanged areas
+        // were filtered above.
         queued += render_marine_grouped(specs, prio, nowEpochSec);
         ++state_version_;
         return queued > 0 ? OfferResult::kQueued
@@ -402,7 +415,15 @@ class Pipeline {
     if (frame.mt == 44) {
       dcr::Mt44 m;
       if (!dcr::decodeMt44(frame.raw, m)) return OfferResult::kBadFrame;
-      if (m.empty) {
+      if (m.empty || (m.a1 == 0 && m.a3 == 0 && m.a4 == 0)) {
+        // No provider/hazard and not an alert/update/cancel:
+        // content-free null DCX even if reserved/EM bits are
+        // set.  The null form actually broadcast carries
+        // A2=111 (Japan), so requiring A2==0 let it through as
+        // [[TEST]] [[LOCAL GOVERNMENT INFO]] Vn=0, 9 lines,
+        // on 2026-12-19 16:21 (raw C6B2E40DE0...: A1=0,
+        // A2=111, A3=0, A4=0, Vn=0, all other fields zero).
+        // A1!=0 with provider/hazard zero still fails open.
         ++counters_.empty_mt44;
         return OfferResult::kEmpty;
       }
@@ -887,33 +908,37 @@ class Pipeline {
     return f;
   }
 
-  // Marine grouping (案1+案2, 2026-12-17): specs whose region
-  // has no remembered warning code are first reports and are
-  // grouped by rendered kind prefix ("[MW] <Lv.3> Storm"), areas
-  // joined with "|" (kind separated by ": ", JPEQ FELT AREA
-  // form) and split across lines so each line stays
-  // <=200 bytes.  Changed areas (remembered code differs, incl.
-  // lifted) go through render_and_queue individually so the
-  // <U/G>/<D/G>/<LIFTED> forms are unchanged.  Title line is
-  // sent once, first.  State (marine_code_/marine_level_) is
-  // updated for grouped areas exactly as for individual ones,
-  // so persistence/dedup behaviour is unchanged.
+  // Marine grouping (案1+案2, 2026-12-17): every area in the
+  // frame is grouped by rendered kind prefix ("[MW] <Lv.3>
+  // Storm", "[MW] Dense fog", "[MW] <U/G Lv.4> Typhoon",
+  // "[MW] <LIFTED>"), areas joined with " | " after ": "
+  // (kind separated by ": ", JPEQ FELT AREA form) and split
+  // across lines so each line stays <=200 bytes.  Changed
+  // areas group exactly like first reports: grouping only
+  // first reports sent known regions changing kind one line
+  // per area (2026-12-17 20:40 Dense fog log).  Every marine
+  // line uses the same "[MW] <kind>: <area>" form, lone or
+  // grouped, first report or change (2026-12-18, YNGMT:
+  // eliminate all marine notation variation).
+  // Title line is sent once, first.  State (marine_code_/
+  // marine_level_) is updated for grouped areas exactly as
+  // for individual ones, so persistence/dedup behaviour is
+  // unchanged; a non-wind kind clears the remembered wind
+  // level, matching what restore_state() rebuilds from the
+  // persisted code alone.
   int render_marine_grouped(std::vector<jpeq_lite::Spec>& specs,
                             int priority, int64_t nowEpochSec) {
     struct Group {
       std::string prefix;  // "[MW] <Lv.3> Storm"
       std::vector<std::string> areas;
+      bool any_first = false;
     };
     std::vector<Group> groups;
     std::vector<jpeq_lite::Spec> individual;
     std::string title;
     bool is_test = false;
     for (auto& spec : specs) {
-      bool first = spec.region && spec.warning &&
-                   *spec.warning != 0 &&
-                   marine_code_.find(*spec.region) ==
-                       marine_code_.end();
-      if (!first) {
+      if (!spec.region || !spec.warning) {
         individual.push_back(spec);
         continue;
       }
@@ -929,30 +954,74 @@ class Pipeline {
       std::string content = lines[1];
       if (satellite_unknown_line(content))
         last_unknown_lines_.push_back(content);
-      size_t sep = content.rfind(" | ");
+      int code = static_cast<int>(*spec.warning);
+      int level = (code >= 20 && code <= 23) ? code - 19 : 0;
+      auto prev_code = marine_code_.find(*spec.region);
+      bool first = code != 0 &&
+                   (prev_code == marine_code_.end() ||
+                    prev_code->second == 0);
+      // U/G, D/G tag from the remembered wind level, as in
+      // render_and_queue; grouping is by the tagged prefix, so
+      // upgrades and plain reports never merge into one line.
+      if (level > 0) {
+        auto prev_level = marine_level_.find(*spec.region);
+        if (prev_level != marine_level_.end() &&
+            prev_level->second != level) {
+          const char* tag = level > prev_level->second
+                                ? "<U/G Lv."
+                                : "<D/G Lv.";
+          size_t pos = content.find("<Lv.");
+          if (pos != std::string::npos)
+            content.replace(pos, 4, tag);
+        }
+      }
+      size_t sep = content.rfind(": ");
       std::string prefix = sep == std::string::npos
                                ? content
                                : content.substr(0, sep);
       std::string area = sep == std::string::npos
                              ? std::string()
-                             : content.substr(sep + 3);
+                             : content.substr(sep + 2);
+      // ": " is 2 chars; sep+3 ate the area initial (ff bug).
       Group* g = nullptr;
       for (auto& cand : groups)
         if (cand.prefix == prefix) { g = &cand; break; }
       if (!g) {
-        groups.push_back({prefix, {}});
+        groups.push_back({prefix, {}, false});
         g = &groups.back();
       }
       if (!area.empty()) g->areas.push_back(area);
-      int code = static_cast<int>(*spec.warning);
-      marine_code_[*spec.region] = code;
-      if (code >= 20 && code <= 23)
-        marine_level_[*spec.region] = code - 19;
+      g->any_first = g->any_first || first;
+      if (code == 0) {
+        marine_level_.erase(*spec.region);
+        marine_code_.erase(*spec.region);
+      } else {
+        marine_code_[*spec.region] = code;
+        if (level > 0)
+          marine_level_[*spec.region] = level;
+        else
+          marine_level_.erase(*spec.region);
+      }
     }
     int queued = 0;
     if (!groups.empty()) {
       std::vector<std::string> lines;
-      lines.push_back(title);
+      // One Dc14 announcement arrives as several frames ~20 s
+      // apart, each rendering the same title (2026-12-18 23:35:
+      // six frames, six identical titles).  Send the title
+      // once per announcement batch: same title text within
+      // 15 min is the same batch; the [MW] lines are
+      // self-describing.  A new announcement time (next batch)
+      // or a later change sends its title again.
+      bool repeat_title =
+          title == last_marine_title_ &&
+          nowEpochSec >= last_marine_title_sec_ &&
+          nowEpochSec - last_marine_title_sec_ <= 900;
+      if (!repeat_title) {
+        lines.push_back(title);
+        last_marine_title_ = title;
+        last_marine_title_sec_ = nowEpochSec;
+      }
       for (const auto& g : groups) {
         std::string line = g.prefix + ": ";
         bool first_area = true;
@@ -1205,6 +1274,8 @@ class Pipeline {
   // Marine warning code per region (incl. fog/icing/swell),
   // persisted so unchanged warnings stay DUP across reboot.
   std::map<int64_t, int> marine_code_;
+  std::string last_marine_title_;
+  int64_t last_marine_title_sec_ = 0;
   uint32_t state_version_ = 0;
   // Weather level per wx|<office>|<family> subject (satellite
   // side), for <U/G Lv.n>/<D/G Lv.n>/<LIFTED> transitions.

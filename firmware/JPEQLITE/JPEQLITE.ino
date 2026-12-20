@@ -87,7 +87,23 @@
 #include "freertos/task.h"
 #include "freertos/idf_additions.h"  // xTaskCreatePinnedToCoreWithCaps
 
+// wifi_config.h / send_config.h first: send_config.h may bake
+// in the OTA manifest URL / auto-apply defaults
+// (JPEQLITE_OTA_*_DEFAULT, management-PC form), and pipeline.hpp
+// pulls in runtime_config.hpp, which reads those macros.
+#if __has_include("wifi_config.h")
+#include "wifi_config.h"
+#else
+#define WIFI_SSID "YOUR_SSID_HERE"
+#define WIFI_PASS "YOUR_PASSWORD_HERE"
+#endif
+
+#if __has_include("send_config.h")
+#include "send_config.h"
+#endif
+
 #include "src/pipeline.hpp"
+#include "src/sat_frame_route.hpp"
 #include "src/sat_link_watch.hpp"
 #include "src/test_all.hpp"
 #include "src/send/discord_payload.hpp"
@@ -124,17 +140,6 @@
 #include "src/log/log_store.hpp"
 #include "src/log/log_http.hpp"
 #include "src/schedule/memorial_data.hpp"
-
-#if __has_include("wifi_config.h")
-#include "wifi_config.h"
-#else
-#define WIFI_SSID "YOUR_SSID_HERE"
-#define WIFI_PASS "YOUR_PASSWORD_HERE"
-#endif
-
-#if __has_include("send_config.h")
-#include "send_config.h"
-#endif
 // Channel name/key: public, hardcode approved by YNGMT 2026-12-13.
 // Key changed EQ== -> AQ== 2026-12-14: JPEQLITE+EQ== hashes to
 // 0x08, the same as LongFast+AQ==, so receivers could not tell the
@@ -254,7 +259,7 @@
 #define JPEQLITE_FW_MINOR 2
 #endif
 #ifndef JPEQLITE_FW_PATCH
-#define JPEQLITE_FW_PATCH 1
+#define JPEQLITE_FW_PATCH 11
 #endif
 #define JPEQLITE_STR2(x) #x
 #define JPEQLITE_STR(x) JPEQLITE_STR2(x)
@@ -558,9 +563,9 @@ static volatile bool g_eew_active = false;
 struct SatLine {
   char text[160];
   uint64_t t0_us;   // UDP receive-complete (latency T0)
-  uint8_t urgent;   // 0 normal, 1 EEW, 2 J-ALERT
+  uint8_t urgent;   // 0 normal, 1 EEW, 2 J-ALERT / L-ALERT
 };
-static QueueHandle_t g_eew_queue = nullptr;     // EEW / J-ALERT frames
+static QueueHandle_t g_eew_queue = nullptr;     // EEW / J/L-ALERT frames
 static QueueHandle_t g_router_queue = nullptr;  // other satellite frames
 
 // Defer OTA image confirmation to the health gate (ota design section 4.1).
@@ -3175,17 +3180,9 @@ static void dm_task(void*) {
 }
 
 // ---- satellite input -------------------------------------------------
-static uint8_t urgent_kind_of(const dcr::Frame& f) {
-  if (f.mt == 44) {
-    dcr::Mt44 m;
-    if (dcr::decodeMt44(f.raw, m) && m.a2 == 111 &&
-        (m.a3 == 2 || m.a3 == 3))
-      return 2;  // J-ALERT
-    return 0;
-  }
-  if (f.mt == 43 && dcr::gi(f.raw, 17, 4) == 1) return 1;  // EEW Dc1
-  return 0;
-}
+// Frame routing (urgent queue / normal queue / empty-MT44 drop)
+// lives in src/sat_frame_route.hpp so host tests cover the exact
+// classification the sketch uses.
 
 // Satellite-silence supervision (2026-12-17): frames arrive every
 // ~2 s while tracking, so 30 s without one is abnormal and must
@@ -3244,6 +3241,21 @@ static void route_sat_line(const char* line, uint64_t t0_us) {
       log_line(jpeqlite::LogLevel::kInfo, 24, msg);
     }
   }
+  if (frame.mt == 43 || frame.mt == 44) {
+    // Raw-frame log once per distinct MT43/MT44 frame: enables
+    // bit-level audit afterwards (MT44 since 2026-12-18; MT43
+    // added 2026-12-20 after the Vn=0 / marine code 1024 frame
+    // left no raw record).  The $QZQSM line is ~80 chars, so the
+    // 192-byte message and the 256-byte log-line cap keep it
+    // whole through HTTP log transfer.
+    static jpeqlite_sat::RawFrameLogGate raw_gate;
+    if (raw_gate.first_sighting(frame)) {
+      char msg[192];
+      std::snprintf(msg, sizeof(msg), "satellite raw mt%d svid=%d %.120s",
+                    frame.mt, frame.svid, line);
+      log_line(jpeqlite::LogLevel::kInfo, 24, msg);
+    }
+  }
   g_sat_watch.on_frame(millis());
   if (frame.mt == 63) {
     // MT63 null frame: the L1S link heartbeat.  It proves the
@@ -3252,10 +3264,17 @@ static void route_sat_line(const char* line, uint64_t t0_us) {
     // category and log/display it every ~4 s).
     return;
   }
+  jpeqlite_sat::SatFrameRoute route =
+      jpeqlite_sat::classify_sat_frame(frame);
+  if (route == jpeqlite_sat::SatFrameRoute::kDropEmptyMt44) {
+    // Empty/null DCX: tracking proof only.  Do not let it occupy
+    // the normal queue ahead of, or displace, a real report.
+    return;
+  }
   SatLine item;
   std::snprintf(item.text, sizeof(item.text), "%s", line);
   item.t0_us = t0_us;
-  item.urgent = urgent_kind_of(frame);
+  item.urgent = jpeqlite_sat::sat_frame_urgent_kind(route);
   QueueHandle_t q = item.urgent ? g_eew_queue : g_router_queue;
   if (xQueueSend(q, &item, 0) != pdTRUE)
     log_line(jpeqlite::LogLevel::kWarn, 21, "satellite queue full, dropped");
@@ -3369,7 +3388,8 @@ static void alert_mail_enqueue(const std::string& subject,
                                const std::string& hist = "");
 static void unknown_word_check(
     int mt, int dc, const std::vector<std::string>& unknown_lines,
-    const std::vector<std::string>& sent_lines);
+    const std::vector<std::string>& sent_lines,
+    const std::string& raw_line);
 static void unknown_word_check_text(const std::string& source,
                                     const std::string& line);
 
@@ -3413,9 +3433,15 @@ static void offer_frame_locked(const SatLine& item) {
       unknown_lines = g_pipeline->last_unknown_lines();
       xSemaphoreGive(g_pipeline_mutex);
     }
-    unknown_word_check(frame.mt,
-                       frame.mt == 43 ? dcr::gi(frame.raw, 17, 4) : 0,
-                       unknown_lines, lines);
+    int category = 0;
+    if (frame.mt == 43) {
+      category = dcr::gi(frame.raw, 17, 4);  // Dc number
+    } else if (frame.mt == 44) {
+      dcr::Mt44 m;
+      if (dcr::decodeMt44(frame.raw, m)) category = m.a3;  // provider
+    }
+    unknown_word_check(frame.mt, category, unknown_lines, lines,
+                       item.text);
   }
   // Record tsunami broadcasts into DM history (Python records at
   // broadcast time, cap 50, persisted).
@@ -4710,7 +4736,7 @@ static std::string region_code_of(const std::string& href) {
 struct MailJob {
   char subject[160];
   char body[1024];
-  char hist[320];  // appended to /unknown_words.log by mail_task
+  char hist[640];  // appended to /unknown_words.log by mail_task
   uint8_t kind = 0;  // 0 = body above, 1 = log mail, 2 = log HTTP
   // kind 1: categorized log attachment contents built by
   // housekeep (internal stack reads flash; mail_task stack is
@@ -4741,7 +4767,7 @@ static QueueHandle_t g_mail_queue = nullptr;
 /* Unknown-word history lines for housekeep (internal stack) to
  * append to /unknown_words.log: mail/sat tasks have PSRAM
  * stacks and flash writes from them assert (2026-12-17). */
-struct HistLine { char text[320]; };
+struct HistLine { char text[640]; };
 static QueueHandle_t g_hist_queue = nullptr;
 static jpeq_smtp::SmtpConfig alert_mail_config() {
   jpeq_smtp::SmtpConfig cfg;
@@ -4811,7 +4837,8 @@ static void alert_mail_enqueue(const std::string& subject,
 static void unknown_word_record(const std::string& source,
                                 const std::string& line,
                                 const std::string& note,
-                                const std::vector<std::string>& context) {
+                                const std::vector<std::string>& context,
+                                const std::string& raw_line = "") {
   static const char* kMarkers[] = {
       "(code ", "(untranslated)", "Unknown municipality name",
       "(Japanese free text omitted", " missing)",
@@ -4820,6 +4847,11 @@ static void unknown_word_record(const std::string& source,
   bool hit = false;
   for (const char* m : kMarkers)
     if (line.find(m) != std::string::npos) hit = true;
+  // Japanese-flowed unknown lines carry no marker; record them
+  // too (fixed-frame "Japanese original" is intentional).
+  if (line.find("Japanese original") == std::string::npos &&
+      jpeq_lite::contains_japanese(line))
+    hit = true;
   if (!hit) return;
   uint64_t h = 1469598103934665603ull;
   auto mix = [&h](const char* s, size_t n) {
@@ -4838,6 +4870,11 @@ static void unknown_word_record(const std::string& source,
   persist_logf(LogLvl::kWarn, "[unknown] %s %s", source.c_str(),
                line.c_str());
   Serial.printf("[unknown] %s %s\n", source.c_str(), line.c_str());
+  // Tie the raw frame to this occurrence in the transferred log
+  // (separate line so the 256-byte log cap cannot truncate it).
+  if (!raw_line.empty())
+    persist_logf(LogLvl::kWarn, "[unknown-raw] %s raw=%s",
+                 source.c_str(), raw_line.c_str());
   // No flash writes here: the satellite task stack lives in
   // PSRAM and spi_flash asserts on it (crash loop 2026-12-17
   // 04:58).  mail_task appends the history file instead.
@@ -4847,29 +4884,40 @@ static void unknown_word_record(const std::string& source,
   body += "日時: " + when + " JST\n";
   body += "経路: " + source + "\n\n";
   body += "該当行:\n" + line + "\n";
+  if (!raw_line.empty())
+    body += "\n生フレーム:\n" + raw_line + "\n";
   if (!context.empty()) {
     body += "\n送信した残りの行:\n";
     for (const std::string& l : context) body += l + "\n";
   }
   body += "\n履歴は機内の /unknown_words.log にも残してあります。\n";
-  alert_mail_enqueue("[JPEQ Lite] 辞書未登録の語 (" + source + ")",
-                     body, when + " " + source + " " + line);
+  alert_mail_enqueue(
+      "[JPEQ Lite] 辞書未登録の語 (" + source + ")", body,
+      when + " " + source + " " + line +
+          (raw_line.empty() ? "" : " raw=" + raw_line));
 }
 static void unknown_word_check(
     int mt, int dc, const std::vector<std::string>& lines,
-    const std::vector<std::string>& sent_lines) {
+    const std::vector<std::string>& sent_lines,
+    const std::string& raw_line) {
   char src[48];
-  std::snprintf(src, sizeof(src), "衛星 MT%d Dc%d", mt, dc);
+  if (mt == 44)
+    std::snprintf(src, sizeof(src), "衛星 MT44 provider%d", dc);
+  else
+    std::snprintf(src, sizeof(src), "衛星 MT%d Dc%d", mt, dc);
   for (const std::string& line : lines)
     unknown_word_record(src, line,
-                        "電文はそのまま送信済みです。", sent_lines);
+                        "電文はそのまま送信済みです。", sent_lines,
+                        raw_line);
 }
 static void unknown_word_check_text(const std::string& source,
                                     const std::string& line) {
   // Network-side unknown forms only; satellite forms are
   // recorded on the satellite path (avoid double mail).
   if (line.find("(untranslated)") == std::string::npos &&
-      line.find("UNK WARNING (code:") == std::string::npos)
+      line.find("UNK WARNING (code:") == std::string::npos &&
+      line.find("(code ") == std::string::npos &&
+      !jpeq_lite::contains_japanese(line))
     return;
   unknown_word_record(source, line,
                       "電文はそのまま送信済みです。", {});
@@ -5887,6 +5935,16 @@ static void tornado_cycle() {
   auto entries = fetch_feed(jpeq_lite::endpoints::kJmaExtraXml,
                             g_health_megaquake);
   if (!entries) return;
+  // Collect first, send after: VPHW50 and VPHW51 for the same
+  // area+validity in one feed cycle are one advisory (2026-12-18
+  // screenshot: both went out).  Keep only the sighting version.
+  struct Candidate {
+    uint32_t area_code = 0;
+    std::string when;
+    std::string valid;
+    bool sighting = false;
+  };
+  std::vector<Candidate> candidates;
   for (const auto& entry : *entries) {
     bool sighting = entry.href.find("VPHW51") != std::string::npos;
     if (!sighting &&
@@ -5916,28 +5974,34 @@ static void tornado_cycle() {
       when = report.substr(0, 4) + "/" + report.substr(5, 2) +
              "/" + report.substr(8, 2) + " " + report.substr(11, 5);
     }
-    // First Area code in the headline is the primary subdivision
-    // (or office) code; translate through the monitored-area
-    // table, else keep the code (never Japanese).
-    std::string area_en;
+    uint32_t area_code = 0;
     size_t area_pos = xml.find("<Area>");
     if (area_pos != std::string_view::npos) {
       std::string code =
           xml_tag_text(xml.substr(area_pos), "Code");
-      uint32_t area_code =
+      area_code =
           static_cast<uint32_t>(std::strtoul(code.c_str(), nullptr, 10));
-      const char* en = nullptr;
-      uint32_t url_code = 0;
-      if (area_code &&
-          jpeq_lite::weatherAreaEn(area_code, &en, &url_code) && en)
-        area_en = en;
-      else if (!code.empty())
-        area_en = "(code " + code + ")";
     }
+    Candidate cand{area_code, when, valid, sighting};
+    bool replaced = false;
+    for (auto& c : candidates) {
+      if (c.area_code == cand.area_code && c.valid == cand.valid) {
+        if (cand.sighting && !c.sighting) c = cand;
+        replaced = true;
+        break;
+      }
+    }
+    if (!replaced) candidates.push_back(cand);
+  }
+  for (const auto& cand : candidates) {
+    std::string area_en;
+    uint32_t office = 0;
+    jpeq_lite::weatherAreaNameEn(cand.area_code, area_en, office);
     {
       static std::vector<std::pair<std::string, int>> stages;
-      std::string key = area_en + "|" + valid;
-      int stage = sighting ? 51 : 50;
+      std::string key = std::to_string(office ? office : cand.area_code) +
+                        "|" + cand.valid;
+      int stage = cand.sighting ? 51 : 50;
       int prev = 0;
       for (auto& [k, v] : stages) if (k == key) prev = v;
       if (prev >= stage) continue;
@@ -5949,26 +6013,17 @@ static void tornado_cycle() {
         if (stages.size() > 256) stages.erase(stages.begin());
       }
     }
-    std::string body_line = sighting
-        ? "[WX] Tornado advisory (sighting reported)"
-        : "[WX] Tornado advisory";
-    if (!area_en.empty()) body_line += " | " + area_en;
-    if (valid.size() >= 16)
-      body_line += " | Valid until " + valid.substr(11, 5);
-    std::vector<std::string> lines = {
-        "[[TORNADO ADVISORY]] " + when, body_line};
-    for (size_t li = 0; li < lines.size(); ++li) {
-      if (xSemaphoreTake(g_pipeline_mutex, portMAX_DELAY) == pdTRUE) {
-        g_pipeline->offer_network_text(
-            lines[li],
-            jpeq_lite::normalPriorityForText(lines[li]),
-            now_epoch_sec(), false, li == 0 ? "JMA" : "");
-        xSemaphoreGive(g_pipeline_mutex);
-      }
+    std::string valid_hhmm =
+        cand.valid.size() >= 16 ? cand.valid.substr(11, 5) : "";
+    auto msg = jpeq_lite::renderTornadoAdvisory(
+        cand.area_code, cand.when, valid_hhmm, cand.sighting);
+    if (xSemaphoreTake(g_pipeline_mutex, portMAX_DELAY) == pdTRUE) {
+      g_pipeline->offer_network_message(msg, now_epoch_sec());
+      xSemaphoreGive(g_pipeline_mutex);
     }
-    Serial.printf("[tornado] sent %s\n", body_line.c_str());
+    Serial.printf("[tornado] sent %s\n", msg.lines[1].text.c_str());
     persist_logf(LogLvl::kInfo, "[tornado] sent %s",
-                 body_line.c_str());
+                 msg.lines[1].text.c_str());
     persist_save();
   }
 }
@@ -6199,28 +6254,34 @@ static void typhoon_marine_cycle() {
   auto kind_en = [](const std::string& item) {
     std::string kind = item.substr(0, item.find('|'));
     std::string code = item.substr(item.find('|') + 1);
-    const char* en = "Marine Warning";
-    if (kind == "海上風警報") en = "Marine Wind Warning";
-    else if (kind == "海上強風警報") en = "Marine Gale Warning";
-    else if (kind == "海上暴風警報") en = "Marine Storm Warning";
-    else if (kind == "海上台風警報") en = "Marine Typhoon Warning";
-    else if (kind == "海上濃霧警報") en = "Marine Fog Warning";
-    else if (kind == "海上着氷警報") en = "Marine Icing Warning";
-    else if (kind == "海上うねり警報") en = "Marine Swell Warning";
+    // Same [MW] kind wording as satellite Dc14 / #MW
+    // (2026-12-18, YNGMT: eliminate all marine notation
+    // variation).  Network items carry no area name here, so
+    // the area code stands in the area position.
+    const char* en = "Other";
+    if (kind == "海上風警報") en = "<Lv.1> Wind";
+    else if (kind == "海上強風警報") en = "<Lv.2> Gale";
+    else if (kind == "海上暴風警報") en = "<Lv.3> Storm";
+    else if (kind == "海上台風警報") en = "<Lv.4> Typhoon";
+    else if (kind == "海上濃霧警報") en = "Dense fog";
+    else if (kind == "海上着氷警報") en = "Icing";
+    else if (kind == "海上うねり警報") en = "Swell";
     std::string out = en;
-    if (!code.empty()) out += " (code " + code + ")";
+    out += ": ";
+    out += code.empty() ? "(area code missing)"
+                        : "(code " + code + ")";
     return out;
   };
   std::string when = jst_now_display();
   for (const auto& item : marine_now)
     if (std::find(marine_snapshot->begin(), marine_snapshot->end(),
                   item) == marine_snapshot->end())
-      send2("[[MARINE WARNING]] " + when, "[WX] " + kind_en(item));
+      send2("[[MARINE WARNING]] " + when, "[MW] " + kind_en(item));
   for (const auto& item : *marine_snapshot)
     if (std::find(marine_now.begin(), marine_now.end(), item) ==
         marine_now.end())
       send2("[[MARINE WARNING]] " + when,
-            "[WX] " + kind_en(item) + " <LIFTED>");
+            "[MW] <LIFTED>: " + kind_en(item));
   marine_snapshot = marine_now;
 }
 

@@ -9,11 +9,26 @@ int normalPriorityForText(const std::string& text) {
     return text.rfind(prefix, 0) == 0;
   };
   if (starts("[[SCH_TX]]")) return priority::kScheduled;
+  // Internal category separation (2026-12-19): text-derived rank
+  // must agree with the pipeline category rank for every form, so
+  // a tsunami/EEW line can never fall to kNormalOther and be
+  // overtaken by weather queued after it.
+  if (starts("<<J-ALERT>>") || starts("<<L-ALERT>>") ||
+      starts("[[TEST]] <<J-ALERT>>") || starts("[[TEST]] <<L-ALERT>>"))
+    return priority::kJalert;
+  if (starts("[EEW]") || starts("[EEW #")) return priority::kEew;
   if (starts("[[TSUNAMI") || starts("[TSUNAMI") ||
-      starts("[MAJOR TSUNAMI"))
+      starts("[MAJOR TSUNAMI") || starts("[[NW PACIFIC TSUNAMI]]") ||
+      starts("[NW PACIFIC TSUNAMI]") ||
+      starts("[U/G: MAJOR TSUNAMI") || starts("[D/G: MAJOR TSUNAMI") ||
+      starts("[U/G: TSUNAMI") || starts("[D/G: TSUNAMI"))
     return priority::kTsunami;
   if (starts("[[EARTHQUAKE]]") || starts("[EQ]") ||
-      starts("[[MEGAQUAKE"))
+      starts("[[MEGAQUAKE") || starts("[AFTERSHOCK]") ||
+      starts("[NANKAI TROUGH]"))
+    // Megaquake body lines share the title's rank (2026-12-19):
+    // at kNormalOther the body could be overtaken by weather/
+    // typhoon lines queued after the title, splitting the pair.
     return priority::kNormalEq;
   if (starts("[[WEATHER WARNING]]") || starts("[[MARINE") ||
       starts("[[TORNADO") || starts("[WX]") || starts("[MW]"))

@@ -72,7 +72,7 @@ systemctl --user enable --now jpeqlite-log-receiver.service
 書く。`HOST` は旧JPEQ PCのLANアドレスである。
 
 ```c
-#define JPEQLITE_LOG_HTTP_HOST "192.168.x.x"
+#define JPEQLITE_LOG_HTTP_HOST "192.168.10.111"
 #define JPEQLITE_LOG_HTTP_PORT 8765
 #define JPEQLITE_LOG_HTTP_PATH "/jpeqlite/log"
 #define JPEQLITE_LOG_HTTP_TOKEN ""   // 使う場合のみ実値

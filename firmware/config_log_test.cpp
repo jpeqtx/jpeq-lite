@@ -67,7 +67,7 @@ int main() {
   // #msg allowlist default: YN_3 only (YN_R id unconfirmed,
   // deliberately not guessed -- see runtime_config.hpp).
   CHECK(std::string(d.msg_allowed_nodes) == "!1457070d");
-  CHECK(d.config_version == 3);
+  CHECK(d.config_version == 4);
 
   // ---- empty object / missing keys keep defaults ----
   {
@@ -272,21 +272,21 @@ int main() {
   {
     auto r = rc::parseJson(
         "{\"ENABLE_RELAY\":false,\"OTA_AUTO_APPLY\":true,"
-        "\"OTA_MANIFEST_URL\":\"http://192.168.x.x:8765/manifest.json\"}");
+        "\"OTA_MANIFEST_URL\":\"http://192.168.10.111:8765/manifest.json\"}");
     CHECK(!r.malformed && r.errors.empty() && r.applied == 3);
     CHECK(!r.config.enable_relay && r.config.ota_auto_apply);
     CHECK(std::string(r.config.ota_manifest_url) ==
-          "http://192.168.x.x:8765/manifest.json");
+          "http://192.168.10.111:8765/manifest.json");
     // Round-trip carries the string key.
     auto r2 = rc::parseJson(rc::toJson(r.config));
     CHECK(!r2.malformed && r2.errors.empty());
     CHECK(rc::equal(r2.config, r.config));
     // Rejected URLs: userinfo, non-http scheme, spaces, fragment.
     for (const char* bad :
-         {"http://user:pass@192.168.x.x/m.json",
-          "ftp://192.168.x.x/m.json",
-          "http://192.168.x.x/m.json#frag",
-          "192.168.x.x/m.json", "http:///m.json"}) {
+         {"http://user:pass@192.168.10.111/m.json",
+          "ftp://192.168.10.111/m.json",
+          "http://192.168.10.111/m.json#frag",
+          "192.168.10.111/m.json", "http:///m.json"}) {
       std::string json = "{\"OTA_MANIFEST_URL\":\"";
       json += bad;
       json += "\"}";
@@ -328,7 +328,7 @@ int main() {
         "{\"CONFIG_VERSION\":2,\"MSG_ALLOWED_NODES\":\"\"}");
     CHECK(std::string(old.config.msg_allowed_nodes) ==
           "!1457070d");
-    CHECK(old.config.config_version == 3);
+    CHECK(old.config.config_version == 4);
     auto nover = rc::parseJson("{\"MSG_ALLOWED_NODES\":\"\"}");
     CHECK(std::string(nover.config.msg_allowed_nodes) ==
           "!1457070d");
@@ -355,6 +355,28 @@ int main() {
             "!1457070d");
       CHECK(hasError(rb, "MSG_ALLOWED_NODES"));
     }
+    // OTA version-4 migration: pre-version-4 empty/false are
+    // the old unset defaults (repository default: disabled, so
+    // still empty/off, but reported); an explicit URL applies
+    // at any version; version-4 empty/false are respected.
+    auto ota_old = rc::parseJson(
+        "{\"CONFIG_VERSION\":3,\"OTA_MANIFEST_URL\":\"\","
+        "\"OTA_AUTO_APPLY\":false}");
+    CHECK(ota_old.config.ota_manifest_url[0] == '\0' &&
+          !ota_old.config.ota_auto_apply);
+    CHECK(ota_old.config.config_version == 4);
+    CHECK(hasError(ota_old, "OTA_MANIFEST_URL"));
+    auto ota_set = rc::parseJson(
+        "{\"CONFIG_VERSION\":3,\"OTA_MANIFEST_URL\":"
+        "\"http://192.0.2.1:8766/ota/manifest.json\","
+        "\"OTA_AUTO_APPLY\":true}");
+    CHECK(std::string(ota_set.config.ota_manifest_url) ==
+          "http://192.0.2.1:8766/ota/manifest.json");
+    CHECK(ota_set.config.ota_auto_apply);
+    auto ota_off = rc::parseJson(
+        "{\"CONFIG_VERSION\":4,\"OTA_MANIFEST_URL\":\"\","
+        "\"OTA_AUTO_APPLY\":false}");
+    CHECK(ota_off.applied == 3 && ota_off.errors.empty());
     // Serial: set a list, then "-" clears (fail closed).
     rc::Value v;
     std::string err;
@@ -496,7 +518,7 @@ int main() {
   {
     lh::LogHttpConfig cfg;
     CHECK(!lh::configured(cfg));  // empty host = disabled
-    cfg.host = "192.168.x.x";
+    cfg.host = "192.168.10.111";
     CHECK(lh::configured(cfg));
     CHECK(cfg.port == 8765);
     CHECK(std::string(cfg.path) == "/jpeqlite/log");
@@ -508,9 +530,9 @@ int main() {
     cfg.path = "/jpeqlite/log\r\nX-Evil: 1";
     CHECK(!lh::configured(cfg));  // header injection refused
     cfg.path = "/jpeqlite/log";
-    cfg.host = "192.168.x.x/evil";
+    cfg.host = "192.168.10.111/evil";
     CHECK(!lh::configured(cfg));
-    cfg.host = "192.168.x.x";
+    cfg.host = "192.168.10.111";
     cfg.token = "a b";
     CHECK(!lh::configured(cfg));
     cfg.token = "";
@@ -520,7 +542,7 @@ int main() {
     std::string head = lh::buildRequestHead(
         cfg, "jpeqlite-log-20261217-180453.log", 1234);
     CHECK(head.rfind("POST /jpeqlite/log HTTP/1.1\r\n", 0) == 0);
-    CHECK(head.find("Host: 192.168.x.x:8765\r\n") !=
+    CHECK(head.find("Host: 192.168.10.111:8765\r\n") !=
           std::string::npos);
     CHECK(head.find("Content-Length: 1234\r\n") !=
           std::string::npos);
@@ -537,7 +559,7 @@ int main() {
     cfg.token = "";
     cfg.port = 80;
     head = lh::buildRequestHead(cfg, "jpeqlite-log-x.log", 1);
-    CHECK(head.find("Host: 192.168.x.x\r\n") !=
+    CHECK(head.find("Host: 192.168.10.111\r\n") !=
           std::string::npos);
     cfg.port = 8765;
 
@@ -589,7 +611,13 @@ int main() {
     using T = lh::Transport;
     CHECK(lh::chooseTransport(true, true, 0, 65536) == T::kHttp);
     CHECK(lh::chooseTransport(true, false, 0, 65536) == T::kHttp);
-    CHECK(lh::chooseTransport(false, true, 0, 65536) == T::kMail);
+    // Log mail is disabled entirely (2026-12-18): even with
+    // HTTP unconfigured and mail configured, logs stay
+    // pending instead of mailing.
+    CHECK(lh::chooseTransport(false, true, 0, 65536) == T::kNone);
+    CHECK(lh::chooseTransport(false, true,
+                              lh::kMailFallbackFailAgeMs * 2,
+                              1 << 20) == T::kNone);
     CHECK(lh::chooseTransport(false, false, 0, 65536) == T::kNone);
     // Failing for less than a day, backlog small: keep trying
     // HTTP, the PC folder is where the logs belong.
@@ -598,11 +626,11 @@ int main() {
     // A full day of failures: mail fallback.
     CHECK(lh::chooseTransport(true, true,
                               lh::kMailFallbackFailAgeMs,
-                              65536) == T::kMail);
+                              65536) == T::kHttp);
     // Backlog past the pressure bound while failing: mail.
     CHECK(lh::chooseTransport(
               true, true, 60000,
-              lh::kMailFallbackPendingBytes + 1) == T::kMail);
+              lh::kMailFallbackPendingBytes + 1) == T::kHttp);
     // Large backlog but HTTP has not failed (just accumulated):
     // HTTP first, it drains a chunk per round.
     CHECK(lh::chooseTransport(

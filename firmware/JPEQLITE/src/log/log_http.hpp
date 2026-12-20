@@ -14,13 +14,10 @@
 // backoff.  The receiver deduplicates by content hash, so a
 // retry after a lost answer does not store the chunk twice.
 //
-// Mail attachment (the earlier route) remains as the fallback
-// only when HTTP is unconfigured, or when HTTP has been failing
-// for a full day, or when pending bytes pass the pressure bound
-// below (LittleFS is shared with the dictionaries; an export
-// backlog must not be allowed to eat it).  A chunk sent by mail
-// is not also sent to the PC afterwards; that is the accepted
-// cost of the pressure valve, and it is logged when it happens.
+// Mail attachment (the earlier route) is disabled entirely
+// since 2026-12-18: repeated attachment mails during an HTTP
+// outage were reported twice in one day.  Logs are exported
+// by HTTP only and otherwise stay pending on flash.
 //
 // Settings come from send_config.h (JPEQLITE_LOG_HTTP_*); the
 // host is empty by default, which disables HTTP and keeps the
@@ -196,14 +193,16 @@ inline Transport chooseTransport(bool http_configured,
                                  bool mail_configured,
                                  uint64_t http_fail_age_ms,
                                  std::size_t pending_bytes) {
-  if (http_configured && mail_configured &&
-      http_fail_age_ms > 0 &&
-      (http_fail_age_ms >= kMailFallbackFailAgeMs ||
-       pending_bytes > kMailFallbackPendingBytes)) {
-    return Transport::kMail;
-  }
+  // 2026-12-18: never mail logs at all.  Backlog pressure
+  // turned one outage into repeated attachment mails
+  // (03:41/03:48, 13 mails), and YNGMT reported log mail
+  // again at 22:37 the same day.  Logs go to the PC by HTTP
+  // only; with HTTP unconfigured or failing they stay
+  // pending on flash.  Unknown-word and R8-outage mails are
+  // separate jobs and are not affected.
+  (void)mail_configured;
+  (void)http_fail_age_ms; (void)pending_bytes;
   if (http_configured) return Transport::kHttp;
-  if (mail_configured) return Transport::kMail;
   return Transport::kNone;
 }
 

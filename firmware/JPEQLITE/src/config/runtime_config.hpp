@@ -34,6 +34,19 @@
 #include <string>
 #include <vector>
 
+// OTA defaults may be baked in by send_config.h (management-PC
+// form, 2026-12-17): the operator's own build sets
+// JPEQLITE_OTA_MANIFEST_URL_DEFAULT /
+// JPEQLITE_OTA_AUTO_APPLY_DEFAULT there, so a fresh or migrated
+// config checks the management PC without a serial session.
+// Repository builds leave both unset: OTA disabled, manual apply.
+#ifndef JPEQLITE_OTA_MANIFEST_URL_DEFAULT
+#define JPEQLITE_OTA_MANIFEST_URL_DEFAULT ""
+#endif
+#ifndef JPEQLITE_OTA_AUTO_APPLY_DEFAULT
+#define JPEQLITE_OTA_AUTO_APPLY_DEFAULT 0
+#endif
+
 namespace jpeq_lite {
 namespace runtime_config {
 
@@ -69,17 +82,16 @@ struct RuntimeConfig {
   // by default, so parity is default ON.  Turn off only where this
   // unit must be endpoint-only (see src/send/relay.hpp).
   bool enable_relay = true;
-  // OTA (unsigned/local form; signing + distribution are YNGMT
-  // decisions still pending).  Empty manifest URL = OTA disabled:
-  // no periodic check, no download.  A non-empty URL is an explicit
-  // operator instruction to fetch from that host; http is accepted
-  // only for that configured host (LAN form), https elsewhere.
-  // Auto-apply default off: download+stage automatically, apply
-  // (reboot into the staged slot) only on `ota apply` until the
-  // signing decision is made.  The URL carries no credentials:
-  // userinfo is rejected at validation.
-  char ota_manifest_url[192] = {};
-  bool ota_auto_apply = false;
+  // OTA.  Empty manifest URL = OTA disabled: no periodic check,
+  // no download.  A non-empty URL is an explicit operator
+  // instruction to fetch from that host; http is accepted only
+  // for that configured host (LAN form), https elsewhere.  The
+  // defaults come from send_config.h macros (empty/off in the
+  // repository; the management-PC build bakes in its LAN URL and
+  // auto-apply, with manifest signing via OTA_SIGN_KEY_HEX).
+  // The URL carries no credentials: userinfo is rejected.
+  char ota_manifest_url[192] = JPEQLITE_OTA_MANIFEST_URL_DEFAULT;
+  bool ota_auto_apply = JPEQLITE_OTA_AUTO_APPLY_DEFAULT != 0;
   // Thresholds / modes.
   // Threshold defaults (2026-12-17, YNGMT): normal earthquake
   // reports from intensity 1, EEW from predicted intensity 3,
@@ -94,7 +106,11 @@ struct RuntimeConfig {
   // an operator clearing the list, so the YN_3 default below is
   // kept; a version-3 empty list means nobody (fail closed) and
   // is respected.  A non-empty list is kept at any version.
-  int config_version = 3;     // CONFIG_VERSION
+  // Version 4 (2026-12-17): a pre-version-4 file's empty
+  // OTA_MANIFEST_URL / false OTA_AUTO_APPLY are the old unset
+  // defaults, not an operator disabling OTA, so the send_config.h
+  // defaults are kept; version-4 values are respected as set.
+  int config_version = 5;     // CONFIG_VERSION
   int min_sendo_scale = 10;   // MIN_SENDO_SCALE (10 = intensity 1)
   int eew_min_scale = 30;     // EEW_MIN_SCALE (30 = intensity 3)
   int weather_min_level = 3;  // WEATHER_MIN_LEVEL (Lv.3 = warning)
@@ -713,6 +729,7 @@ inline ParseResult parseJson(const std::string& text) {
   bool version_seen = false;
   bool msg_nodes_seen = false;
   Value msg_nodes_value;
+  std::vector<std::pair<std::string, Value>> deferred_ota;
   if (!cur.eat('{')) {
     r.malformed = true;
     r.errors.push_back("config file is not a JSON object");
@@ -748,6 +765,11 @@ inline ParseResult parseJson(const std::string& text) {
         // pre-version-3 empty = old unset default).
         msg_nodes_seen = true;
         msg_nodes_value = v;
+      } else if (key == "OTA_MANIFEST_URL" ||
+                 key == "OTA_AUTO_APPLY") {
+        // Judged after the whole file (version-4 migration:
+        // pre-version-4 empty/false = old unset defaults).
+        deferred_ota.emplace_back(key, v);
       } else {
         if (key == "CONFIG_VERSION") version_seen = true;
         std::string error;
@@ -807,7 +829,34 @@ inline ParseResult parseJson(const std::string& text) {
         r.errors.push_back(error);
     }
   }
-  cfg.config_version = 3;
+  for (auto& [key, v] : deferred_ota) {
+    bool unset_default =
+        (key == "OTA_MANIFEST_URL" &&
+         v.type == Value::Type::kString &&
+         (v.s.empty() ||
+          // 2026-12-18: old PC LAN address moved .104 -> .105;
+          // a pre-v5 saved .104 URL points at another host and
+          // OTA fails kConnect (error=3).  Keep the new default.
+          (!(version_seen && cfg.config_version >= 5) &&
+           v.s.find("192.168.10.111") != std::string::npos))) ||
+        (key == "OTA_AUTO_APPLY" &&
+         v.type == Value::Type::kBool && !v.b);
+    if (unset_default &&
+        !(version_seen && cfg.config_version >= 4)) {
+      // Pre-version-4 empty/false was the unset default; keep
+      // the send_config.h default instead of disabling OTA.
+      r.errors.push_back(key +
+                         " unset in pre-version-4 config; "
+                         "default kept");
+    } else {
+      std::string error;
+      if (applyValue(cfg, key, v, &error, false))
+        ++r.applied;
+      else
+        r.errors.push_back(error);
+    }
+  }
+  cfg.config_version = 5;
   std::string why;
   if (!crossFieldOk(cfg, &why)) {
     // Inconsistent pair in the file: both keys back to defaults.
