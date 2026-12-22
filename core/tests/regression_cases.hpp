@@ -109,7 +109,7 @@ inline std::vector<RegressionCase> regression_cases() {
     s.region = int64_t(2);
     s.height = int64_t(2);
     s.arrival_special = "31:63";
-    cases.push_back({"DC6-NW-PACIFIC", s, {"[[NW PACIFIC TSUNAMI]] 2026/12/13 05:35", "[NW PACIFIC TSUNAMI] THERE IS A POSSIBILITY OF A DESTRUCTIVE REGIONAL TSUNAMI | Petropavlovsk-Kamchatsky (East Coasts of Kamchatka Peninsula) | Height 1-3 m | Already arrived, or arrival time unknown"}});
+    cases.push_back({"DC6-NW-PACIFIC", s, {"[[TSUNAMI WR]] 2026/12/13 05:35", "[NW PACIFIC TSUNAMI] THERE IS A POSSIBILITY OF A DESTRUCTIVE REGIONAL TSUNAMI | Petropavlovsk-Kamchatsky (East Coasts of Kamchatka Peninsula) | Height 1-3 m | Already arrived, or arrival time unknown"}});
   }
   {
     jpeq_lite::Spec s;

@@ -107,7 +107,7 @@ int main(int argc, char** argv) {
   CHECK(jpeq_dict.load(jpeq_bytes.data(), jpeq_bytes.size(), true, &err));
   CHECK(dcr_dict.entry_count() == 5104);
   CHECK(jpeq_dict.entry_count() == 5485);
-  CHECK(dcr_bytes.size() == 421898);  // core/data/manifest.json
+  CHECK(dcr_bytes.size() == 420706);  // core/data/manifest.json
   CHECK(jpeq_bytes.size() == 464599);  // core/data/manifest.json
 
   // ---- JST conversion incl. year rollover

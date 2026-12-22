@@ -1,15 +1,15 @@
 [
   {
     "namespace": "dcr",
-    "source": "../logic-completeness-2026-12-13/dcr_dict.json",
-    "source_bytes": 908303,
-    "source_sha256": "78e15c6592c42818d9649a0b36781b263500e87f10fdebe488a69ea412ef1427",
+    "source": "../../dcr_dict.json",
+    "source_bytes": 907699,
+    "source_sha256": "404771ffac364c50f0f8b1681749bba784af7a1963a34e83d8455f4c5b00be8f",
     "output": "core/data/dcr_dict.bin",
-    "output_bytes": 421898,
-    "output_sha256": "0375b4e5f504ae924809247538b3b72fca6e1bea21e75ba91bc7b27d3b86acb4",
+    "output_bytes": 420706,
+    "output_sha256": "2e18334a7cbd700c6817503c467eb3d73f8b4668a66f70509356b3f5c6f2e0cc",
     "entries": 5104,
     "index_bytes": 142912,
-    "pool_bytes": 278922,
+    "pool_bytes": 277730,
     "header_bytes": 64,
     "untranslated_entries": 0,
     "en_with_japanese_entries": 0,
@@ -20,11 +20,11 @@
       "existing JPEQ v3.9 tag": 1,
       "fixed_form_exception": 1,
       "normal/unspecified": 5080,
-      "proposal_pending_decision": 1,
       "proposed, in the [[TYPHOON INFO]] style": 2,
       "proposed, parallel to <<J-ALERT>>": 1,
       "reserved": 16,
-      "resolved_by_reference": 1
+      "resolved_by_reference": 1,
+      "decided_2026-12-22": 1
     },
     "flatten_stats": {
       "meta_section_excluded": 1,
