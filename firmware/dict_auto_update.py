@@ -57,7 +57,16 @@ JP_RE = re.compile(r"[぀-ヿ㐀-䶿一-鿿豈-﫿＀-￯]")
 CODE_RE = re.compile(r"\(code:? ?(\d+)\)")
 UNK_RE = re.compile(r"UNK [A-Z ]*\(code:(\d+)\)")
 TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})")
-TX_RE = re.compile(r"\[tx\].*? (?:lora=OK|mqtt=Q|discord=Q) (.*)$")
+# Persisted [tx] form: "[tx] prio=.. .. lora=OK mqtt=Q
+# discord=Q <text>".  The old pattern stopped at the first of
+# lora=/mqtt=/discord=, leaving "mqtt=Q discord=Q " glued to
+# the text and registering the same unknown under a second
+# key (2026-12-22 audit).
+TX_RE = re.compile(
+    r"\[tx\].*?lora=\S+ mqtt=\S+ discord=\S+ (.*)$|"
+    r"\[tx\].*?lora=OK (.*)$")
+TX_GARBAGE_RE = re.compile(
+    r"^(?:mqtt=\S+ discord=\S+ |discord=\S+ )")
 
 
 def unknown_kind(line):
@@ -79,19 +88,106 @@ UNKNOWN_RAW_RE = re.compile(r"\[unknown-raw\] .* raw=(\$QZQSM,\S+)")
 JP_RUN_RE = re.compile(r"[぀-ヿ㐀-䶿一-鿿豈-﫿＀-￯][぀-ヿ㐀-䶿一-鿿豈-﫿＀-￯ ]*")
 
 
+def _canonical_line(line):
+    """Strip legacy registration artefacts from a stored line:
+    the "[tx]" status prefix the old TX_RE left behind, or a
+    whole timestamped log line stored verbatim."""
+    line = (line or "").strip()
+    um = UNKNOWN_RE.search(line)
+    if um:
+        return um.group(5).strip()
+    tm = TX_RE.search(line)
+    if tm:
+        return (tm.group(1) or tm.group(2) or "").strip()
+    return TX_GARBAGE_RE.sub("", line).strip()
+
+
+_STATUS_RANK = {"pending": 0, "candidate_presented": 1,
+                "approved": 2, "rejected": 2, "registered": 3}
+
+
+def _normalize_registry(registry):
+    """Merge legacy duplicate entries (same unknown registered
+    under [unknown] / [tx]-garbage / whole-line forms) into one
+    canonical entry, keeping the most advanced lifecycle
+    status and any recorded raw frame / proposal.  Counts are
+    recomputed from occurrence ids by collect(); a legacy
+    entry with no occurrence ids gets its count recomputed
+    from the logs still present, which corrects the inflated
+    hourly-rescan counts (2026-12-22 audit)."""
+    out = {}
+    for entry in registry.values():
+        if not isinstance(entry, dict):
+            continue
+        line = _canonical_line(entry.get("line", ""))
+        kind = entry.get("kind") or unknown_kind(line)
+        if not line or not kind:
+            continue
+        key = kind + "|" + line
+        cur = out.get(key)
+        if cur is None:
+            cur = dict(entry)
+            cur["kind"] = kind
+            cur["line"] = line
+            cur["category"] = entry.get("category") or ""
+            cur["occurrences"] = list(entry.get("occurrences") or [])
+            out[key] = cur
+            continue
+        if _STATUS_RANK.get(entry.get("status", "pending"), 0) > \
+                _STATUS_RANK.get(cur.get("status", "pending"), 0):
+            cur["status"] = entry.get("status")
+        for field in ("raw_frame", "proposed_en", "category"):
+            if not cur.get(field) and entry.get(field):
+                cur[field] = entry[field]
+        if entry.get("route") == "satellite":
+            cur["route"] = "satellite"
+        for occ in entry.get("occurrences") or []:
+            if occ not in cur["occurrences"]:
+                cur["occurrences"].append(occ)
+        for field, pick in (("first_seen", min), ("last_seen", max)):
+            vals = [v for v in (cur.get(field), entry.get(field)) if v]
+            if vals:
+                cur[field] = pick(vals)
+    return out
+
+
+def _ts_seconds(ts):
+    try:
+        return int(datetime.strptime(
+            ts, "%Y-%m-%d %H:%M:%S").replace(
+                tzinfo=timezone.utc).timestamp())
+    except Exception:
+        return None
+
+
 def collect(log_dir, registry_path):
+    """Merge unknown occurrences from device logs into the
+    registry.  Idempotent (2026-12-22 audit): every occurrence
+    is identified by (timestamp, source form) and recorded in
+    the entry, so rescanning the same logs hourly changes
+    nothing -- counts no longer inflate.  A [tx] line is the
+    sent copy of the same event an [unknown] line records;
+    when an [unknown] occurrence of the same line exists
+    within 10 minutes, the [tx] copy is not counted again.
+    Route/category come from the [unknown] line when present
+    (the [tx] form cannot tell satellite from network for
+    continuation lines).  Arbitrary log lines are not
+    registered: only [unknown] and [tx] forms count."""
     registry = {}
     if registry_path.exists():
         registry = json.loads(registry_path.read_text(encoding="utf-8"))
-    seen_new = 0
-    last_key = None  # entry the next [unknown-raw] line belongs to
+    registry = _normalize_registry(registry)
+    # First pass: gather occurrences.
+    occurrences = []  # (key, when, source, route, category, line, kind)
+    raw_frames = []   # (when, raw) in scan order
     for log in sorted(Path(log_dir).glob("*.log")):
         for raw in log.read_text(encoding="utf-8", errors="replace").splitlines():
+            ts = TS_RE.match(raw)
+            when = ts.group(1) if ts else ""
             rm = UNKNOWN_RAW_RE.search(raw)
-            if rm and last_key and last_key in registry:
-                registry[last_key]["raw_frame"] = rm.group(1)
+            if rm:
+                raw_frames.append((when, rm.group(1)))
                 continue
-            category = ""
             um = UNKNOWN_RE.search(raw)
             if um:
                 line = um.group(5).strip()
@@ -102,42 +198,93 @@ def collect(log_dir, registry_path):
                                 "MT44 provider%s" % um.group(4))
                 else:
                     route = "network"
+                    category = ""
+                source = "unknown"
             else:
                 m = TX_RE.search(raw)
-                line = m.group(1).strip() if m else raw
+                if not m:
+                    continue
+                line = (m.group(1) or m.group(2) or "").strip()
                 route = "satellite" if "[DCR]" in line else "network"
+                category = ""
+                source = "tx"
             kind = unknown_kind(line)
             if not kind:
                 continue
-            ts = TS_RE.match(raw)
-            when = ts.group(1) if ts else ""
-            key = kind + "|" + line
-            last_key = key
-            entry = registry.get(key)
-            if entry is None:
-                registry[key] = {
-                    "kind": kind,
-                    "route": route,
-                    "category": category,
-                    "line": line,
-                    "codes": sorted(set(CODE_RE.findall(line))),
-                    "japanese_original": " ".join(
-                        s.strip() for s in JP_RUN_RE.findall(line)
-                        if s.strip()),
-                    "proposed_en": "",
-                    "raw_frame": "",
-                    "first_seen": when,
-                    "last_seen": when,
-                    "count": 1,
-                    "status": "pending",
-                }
-                seen_new += 1
-            else:
-                entry["count"] += 1
-                if category and not entry.get("category"):
-                    entry["category"] = category
-                if when and when > entry.get("last_seen", ""):
-                    entry["last_seen"] = when
+            occurrences.append((kind + "|" + line, when, source,
+                                route, category, line, kind))
+    unknown_times = {}
+    for key, when, source, *_ in occurrences:
+        if source == "unknown":
+            sec = _ts_seconds(when)
+            if sec is not None:
+                unknown_times.setdefault(key, []).append(sec)
+    seen_new = 0
+    touched = set()
+    for key, when, source, route, category, line, kind in occurrences:
+        if source == "tx":
+            sec = _ts_seconds(when)
+            if sec is not None and any(
+                    abs(sec - u) <= 600
+                    for u in unknown_times.get(key, [])):
+                continue  # sent copy of a recorded occurrence
+        occ_id = when + "|" + source
+        entry = registry.get(key)
+        if entry is None:
+            entry = {
+                "kind": kind,
+                "route": route,
+                "category": category,
+                "line": line,
+                "codes": sorted(set(CODE_RE.findall(line))),
+                "japanese_original": " ".join(
+                    s.strip() for s in JP_RUN_RE.findall(line)
+                    if s.strip()),
+                "proposed_en": "",
+                "raw_frame": "",
+                "first_seen": when,
+                "last_seen": when,
+                "count": 0,
+                "occurrences": [],
+                "status": "pending",
+            }
+            registry[key] = entry
+            seen_new += 1
+        if occ_id not in entry["occurrences"]:
+            entry["occurrences"].append(occ_id)
+        if source == "unknown":
+            # Explicit route/category beats the [tx] guess.
+            entry["route"] = route
+            if category:
+                entry["category"] = category
+        elif category and not entry.get("category"):
+            entry["category"] = category
+        if when:
+            if not entry.get("first_seen") or when < entry["first_seen"]:
+                entry["first_seen"] = when
+            if when > entry.get("last_seen", ""):
+                entry["last_seen"] = when
+        touched.add(key)
+    # Raw frames follow their [unknown] line in the log; attach
+    # each to the entry whose occurrence shares its timestamp.
+    by_when = {}
+    for key, when, source, *_ in occurrences:
+        if source == "unknown":
+            by_when.setdefault(when, key)
+    for when, raw_frame in raw_frames:
+        key = by_when.get(when)
+        if key and key in registry:
+            registry[key]["raw_frame"] = raw_frame
+    for key, entry in registry.items():
+        entry["occurrences"] = sorted(set(entry["occurrences"]))[-5000:]
+        # Count from occurrence ids for entries this scan saw
+        # (corrects legacy inflated counts) or that already
+        # carry ids; a legacy entry absent from the retained
+        # logs keeps its recorded count rather than zeroing.
+        if key in touched or entry["occurrences"]:
+            entry["count"] = len(entry["occurrences"])
+        if entry.get("category") is None:
+            entry["category"] = ""
     registry_path.parent.mkdir(parents=True, exist_ok=True)
     registry_path.write_text(
         json.dumps(registry, ensure_ascii=False, indent=1, sort_keys=True),

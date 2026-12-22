@@ -12,6 +12,8 @@
 
 #include "JPEQLITE/src/sat_frame_route.hpp"
 #include "JPEQLITE/src/sat_link_watch.hpp"
+#include "JPEQLITE/src/alive_watch.hpp"
+#include "dcr_link.hpp"
 
 using jpeqlite_sat::SatLineAssembler;
 using jpeqlite_sat::SatSilenceWatch;
@@ -212,10 +214,16 @@ static void test_raw_frame_log_gate() {
   FrameBuilder marine2(43);
   marine2.put(17, 4, 14).put(214, 6, 1);
   CHECK(gate.first_sighting(marine2.frame));
-  // Status-bit churn alone is not a new frame.
+  // MT43 byte 2 is content (Rc/Dc/time bits): a frame
+  // differing only there IS a new raw frame (2026-12-22
+  // audit; the old shared MT44 mask zeroed it).
+  FrameBuilder byte2 = marine;
+  byte2.frame.raw[2] = 0xFF;
+  CHECK(gate.first_sighting(byte2.frame));
+  // MT43 transmission-counter churn alone is not a new frame.
   FrameBuilder churn = marine;
-  churn.frame.raw[1] |= 0x03;
-  churn.frame.raw[2] = 0xFF;
+  churn.frame.raw[27] |= 0x03;
+  churn.frame.raw[28] = 0xFF;
   CHECK(!gate.first_sighting(churn.frame));
   // MT44 with identical payload bits is judged separately.
   FrameBuilder dcx(44);
@@ -225,6 +233,76 @@ static void test_raw_frame_log_gate() {
   // MT63 null frames never log raw.
   FrameBuilder nullf(63);
   CHECK(!gate.first_sighting(nullf.frame));
+  // MT44 SD status churn alone is not a new frame.
+  jpeqlite_sat::RawFrameLogGate gate44;
+  FrameBuilder dcx2(44);
+  dcx2.put(24, 2, 1).put(26, 9, 111).put(40, 7, 74);
+  CHECK(gate44.first_sighting(dcx2.frame));
+  FrameBuilder sd = dcx2;
+  sd.frame.raw[1] |= 0x03;
+  sd.frame.raw[2] = 0xFF;
+  CHECK(!gate44.first_sighting(sd.frame));
+}
+
+static void test_mixed_line_rescue() {
+  // A $QZQSM sentence embedded in a housekeeping line is
+  // rescued whole (2026-12-22 audit, 2 lost frames).
+  std::string hex(63, 'A');
+  std::string sentence = "$QZQSM,57," + hex + "*1F";
+  std::string mixed = ">> [spresense] alive why=periodic " +
+                      sentence + " trailing";
+  char out[128];
+  size_t n = jpeqlite_sat::extract_qzqsm_sentence(
+      mixed.c_str(), out, sizeof(out));
+  CHECK(n == sentence.size());
+  CHECK(sentence == out);
+  // The rescued sentence parses as a frame (checksum is
+  // parseLine's job; a wrong checksum still rejects there).
+  dcr::Frame frame;
+  CHECK(!dcr::parseLine(out, frame) || frame.svid == 57);
+  // Housekeeping text merely mentioning $QZQSM is not rescued.
+  CHECK(jpeqlite_sat::extract_qzqsm_sentence(
+            ">> [spresense] alive $QZQSM,57,short*12", out,
+            sizeof(out)) == 0);
+  CHECK(jpeqlite_sat::extract_qzqsm_sentence(
+            ">> [spresense] alive why=periodic", out,
+            sizeof(out)) == 0);
+  // Fragments count as housekeeping; plain text does not.
+  CHECK(jpeqlite_sat::contains_housekeeping_fragment(
+      "spresense] alive why=periodic fage=10"));
+  CHECK(jpeqlite_sat::contains_housekeeping_fragment(
+      "alive2 gnss=on sat=1"));
+  CHECK(!jpeqlite_sat::contains_housekeeping_fragment(
+      "satellite frame accepted n=1"));
+  // Log gate: first logs, repeats suppressed with count,
+  // next period logs again carrying the count.
+  jpeqlite_sat::SatLogGate gate(60000);
+  CHECK(gate.should_log(1000));
+  CHECK(gate.suppressed() == 0);
+  CHECK(!gate.should_log(2000));
+  CHECK(!gate.should_log(3000));
+  CHECK(gate.should_log(61000));
+  CHECK(gate.suppressed() == 2);
+}
+
+static void test_alive_watch() {
+  jpeqlite_alive::AliveWatch w;
+  int tx = w.add("tx", 180000, 0);
+  int discord = w.add("discord", 180000, 0);
+  w.observe(tx, 1, 0);
+  w.observe(discord, 1, 0);
+  CHECK(w.all_alive(1000));
+  // tx keeps moving, discord wedges: AND rule goes stale and
+  // names the task (the old OR rule masked this forever).
+  w.observe(tx, 2, 100000);
+  CHECK(w.all_alive(100000));
+  CHECK(!w.all_alive(180001));
+  CHECK(std::string(w.stale_name(180001)) == "discord");
+  CHECK(w.stale_age_ms(180001) == 180001);
+  // Recovery clears the stale state.
+  w.observe(discord, 2, 180002);
+  CHECK(w.all_alive(180002));
+  CHECK(w.stale_name(180002) == nullptr);
 }
 
 int main() {
@@ -233,6 +311,8 @@ int main() {
   test_housekeeping();
   test_frame_route();
   test_raw_frame_log_gate();
+  test_mixed_line_rescue();
+  test_alive_watch();
   std::printf("sat_watch_test: %d checks, %d failures\n", g_checks,
               g_failures);
   return g_failures ? 1 : 0;

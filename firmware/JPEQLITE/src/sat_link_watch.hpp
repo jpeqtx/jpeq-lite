@@ -223,4 +223,99 @@ inline bool is_spresense_housekeeping(const char* line) {
          std::strncmp(line, kPrefix, sizeof(kPrefix) - 1) == 0;
 }
 
+// UART line mixing (2026-12-22 audit): a housekeeping line and
+// a $QZQSM frame have been observed spliced into one received
+// line (the frame embedded after housekeeping text), and the
+// whole line was rejected, losing the satellite frame.  The
+// SPRESENSE writes housekeeping and frames from different
+// contexts on one UART, so the receiver must resynchronise:
+// find an embedded "$QZQSM,<svid>,<63hex>*<2hex>" sentence
+// anywhere in the line and hand back exactly that sentence
+// (checksum validation stays with dcr::parseLine).  Returns
+// the sentence length written to `out` (NUL-terminated), or 0
+// when no complete-looking sentence is present.  A sentence
+// at the very start is the caller's normal path; this is for
+// the mixed case, but accepting it here too is harmless.
+inline size_t extract_qzqsm_sentence(const char* line, char* out,
+                                     size_t out_cap) {
+  if (line == nullptr || out == nullptr || out_cap == 0) return 0;
+  const char* p = std::strstr(line, "$QZQSM,");
+  if (p == nullptr) return 0;
+  // Sentence shape: $QZQSM, + svid digits + ',' + 63 hex + '*'
+  // + 2 hex.  Scan it strictly so housekeeping text that merely
+  // mentions $QZQSM is not rescued as a frame.
+  const char* q = p + 7;  // past "$QZQSM,"
+  const char* svid_begin = q;
+  while (*q >= '0' && *q <= '9') ++q;
+  if (q == svid_begin || q - svid_begin > 4 || *q != ',')
+    return 0;
+  ++q;
+  for (int i = 0; i < 63; ++i, ++q) {
+    const char c = *q;
+    const bool hex = (c >= '0' && c <= '9') ||
+                     (c >= 'A' && c <= 'F') ||
+                     (c >= 'a' && c <= 'f');
+    if (!hex) return 0;
+  }
+  if (*q != '*') return 0;
+  ++q;
+  for (int i = 0; i < 2; ++i, ++q) {
+    const char c = *q;
+    const bool hex = (c >= '0' && c <= '9') ||
+                     (c >= 'A' && c <= 'F') ||
+                     (c >= 'a' && c <= 'f');
+    if (!hex) return 0;
+  }
+  const size_t len = static_cast<size_t>(q - p);
+  if (len + 1 > out_cap) return 0;
+  std::memcpy(out, p, len);
+  out[len] = '\0';
+  return len;
+}
+
+// A housekeeping fragment spliced into another line (or with
+// its head eaten by mixing) still proves the receiver CPU and
+// UART are alive: any line containing the housekeeping marker
+// or an "alive" heartbeat token counts, not only a clean
+// prefix.  Frame sentences are extracted first by the caller,
+// so this never swallows a $QZQSM frame.
+inline bool contains_housekeeping_fragment(const char* line) {
+  if (line == nullptr) return false;
+  return std::strstr(line, "[spresense]") != nullptr ||
+         std::strstr(line, "alive why=") != nullptr ||
+         std::strstr(line, "alive2 ") != nullptr;
+}
+
+// Rate limiter for repetitive satellite log lines (rejected
+// lines, housekeeping): first occurrence logs, then at most
+// once per period, carrying the suppressed count so nothing
+// is silently lost from the record (2026-12-22 audit).
+class SatLogGate {
+ public:
+  explicit SatLogGate(uint32_t period_ms = 60000)
+      : period_ms_(period_ms) {}
+  // True when this occurrence should be logged now.
+  // suppressed() then reports how many were held back since
+  // the previous logged line.
+  bool should_log(uint32_t now_ms) {
+    if (!started_ || now_ms - last_log_ms_ >= period_ms_) {
+      started_ = true;
+      last_log_ms_ = now_ms;
+      last_suppressed_ = suppressed_;
+      suppressed_ = 0;
+      return true;
+    }
+    ++suppressed_;
+    return false;
+  }
+  uint32_t suppressed() const { return last_suppressed_; }
+
+ private:
+  uint32_t period_ms_;
+  bool started_ = false;
+  uint32_t last_log_ms_ = 0;
+  uint32_t suppressed_ = 0;
+  uint32_t last_suppressed_ = 0;
+};
+
 }  // namespace jpeqlite_sat

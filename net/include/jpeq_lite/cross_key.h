@@ -103,6 +103,12 @@ class CrossArbiter {
   // "C\t<subject>\t<facet>\t<value>\t<last_sec>\t<src>".
   std::string serializeState() const;
   int restoreStateLine(const std::vector<std::string>& fields);
+  // Forget every subject in an identity (queue-drop rollback:
+  // the report was recorded as emitted but never queued, so a
+  // repeat must emit again).  Losing the prior facet values is
+  // accepted on that path only; the alternative is a report
+  // that never goes out at all.
+  void forgetIdentity(const CrossIdentity& id);
 
  private:
   struct Entry {

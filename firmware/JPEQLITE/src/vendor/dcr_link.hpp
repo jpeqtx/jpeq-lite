@@ -71,6 +71,54 @@ inline std::vector<std::string> split(const std::string& s) {
   }
   return out;
 }
+// Strict decimal field: digits only (optional leading '-' when
+// signed), the whole field must match, and the value must lie in
+// [lo, hi].  std::stoi/stoul accept prefixes ("56abc" -> 56),
+// leading spaces and '+' and throw on overflow; the QZQSM svid
+// parse sat outside the try block, so a malformed UART line
+// could throw through the satellite task (2026-12-22 audit).
+inline bool parseIntStrict(const std::string& text, int64_t lo,
+                           int64_t hi, int64_t& out) {
+  if (text.empty() || text.size() > 19) return false;
+  size_t i = 0;
+  bool neg = false;
+  if (text[0] == '-') {
+    if (lo >= 0) return false;
+    neg = true;
+    i = 1;
+    if (text.size() == 1) return false;
+  }
+  uint64_t v = 0;
+  for (; i < text.size(); ++i) {
+    char c = text[i];
+    if (c < '0' || c > '9') return false;
+    v = v * 10 + static_cast<uint64_t>(c - '0');
+    if (v > 9223372036854775808ull) return false;
+  }
+  int64_t val;
+  if (neg) {
+    val = (v == 9223372036854775808ull)
+              ? INT64_MIN
+              : -static_cast<int64_t>(v);
+  } else {
+    if (v > 9223372036854775807ull) return false;
+    val = static_cast<int64_t>(v);
+  }
+  if (val < lo || val > hi) return false;
+  out = val;
+  return true;
+}
+inline bool parseHexStrict(const std::string& text, uint32_t& out) {
+  if (text.empty() || text.size() > 8) return false;
+  uint32_t v = 0;
+  for (char c : text) {
+    int d = hexVal(c);
+    if (d < 0) return false;
+    v = (v << 4) | static_cast<uint32_t>(d);
+  }
+  out = v;
+  return true;
+}
 inline bool parseHex63(const std::string& hex, std::array<uint8_t, 32>& raw) {
   if (hex.size() != 63) return false;
   raw.fill(0);
@@ -116,7 +164,10 @@ inline bool parseLine(const std::string& lineIn, Frame& out) {
     if (cs != static_cast<uint8_t>((hi << 4) | lo)) return false;
     Frame f;
     f.kind = FrameKind::kLegacyQzqsm;
-    f.svid = std::stoi(fields[1]);
+    int64_t svid = 0;
+    if (!detail::parseIntStrict(fields[1], 0, 1023, svid))
+      return false;
+    f.svid = static_cast<int>(svid);
     if (!detail::parseHex63(fields[2], f.raw)) return false;
     f.mt = (f.raw[1] >> 2) & 0x3F;
     out = f;
@@ -132,31 +183,46 @@ inline bool parseLine(const std::string& lineIn, Frame& out) {
   if (crc16Ccitt(body.data(), body.size()) != want) return false;
 
   Frame f;
-  try {
-    if (fields.size() >= 2 && fields[1] == "H") {
-      if (fields.size() != 8) return false;
-      f.kind = FrameKind::kHeartbeat;
-      f.version = std::stoi(fields[2]);
-      f.seq = static_cast<uint32_t>(std::stoul(fields[3]));
-      f.rxEpoch = std::stoll(fields[4]);
-      f.hbRxFrames = static_cast<uint32_t>(std::stoul(fields[5]));
-      f.hbBadSentences = static_cast<uint32_t>(std::stoul(fields[6]));
-      f.hbLastFrameAgeSec = static_cast<uint32_t>(std::stoul(fields[7]));
-    } else {
-      if (fields.size() != 8) return false;
-      f.kind = FrameKind::kReport;
-      f.version = std::stoi(fields[1]);
-      f.seq = static_cast<uint32_t>(std::stoul(fields[2]));
-      f.rxEpoch = std::stoll(fields[3]);
-      f.svid = std::stoi(fields[4]);
-      f.mt = std::stoi(fields[5]);
-      f.flags = static_cast<uint32_t>(std::stoul(fields[6], nullptr, 16));
-      if (!detail::parseHex63(fields[7], f.raw)) return false;
-      int mtInRaw = (f.raw[1] >> 2) & 0x3F;
-      if (mtInRaw != f.mt) return false;  // envelope must agree with payload
-    }
-  } catch (...) {
-    return false;
+  // Every numeric field is strict-parsed (whole field, range
+  // checked); no std::stoi/stoul anywhere in the parse path, so
+  // a malformed line can never throw (2026-12-22 audit).
+  auto num = [](const std::string& t, int64_t lo, int64_t hi,
+                int64_t& v) {
+    return detail::parseIntStrict(t, lo, hi, v);
+  };
+  int64_t v = 0;
+  if (fields.size() >= 2 && fields[1] == "H") {
+    if (fields.size() != 8) return false;
+    f.kind = FrameKind::kHeartbeat;
+    if (!num(fields[2], 0, 99, v)) return false;
+    f.version = static_cast<int>(v);
+    if (!num(fields[3], 0, 4294967295ll, v)) return false;
+    f.seq = static_cast<uint32_t>(v);
+    if (!num(fields[4], 0, 4102444800ll, v)) return false;
+    f.rxEpoch = v;
+    if (!num(fields[5], 0, 4294967295ll, v)) return false;
+    f.hbRxFrames = static_cast<uint32_t>(v);
+    if (!num(fields[6], 0, 4294967295ll, v)) return false;
+    f.hbBadSentences = static_cast<uint32_t>(v);
+    if (!num(fields[7], 0, 4294967295ll, v)) return false;
+    f.hbLastFrameAgeSec = static_cast<uint32_t>(v);
+  } else {
+    if (fields.size() != 8) return false;
+    f.kind = FrameKind::kReport;
+    if (!num(fields[1], 0, 99, v)) return false;
+    f.version = static_cast<int>(v);
+    if (!num(fields[2], 0, 4294967295ll, v)) return false;
+    f.seq = static_cast<uint32_t>(v);
+    if (!num(fields[3], 0, 4102444800ll, v)) return false;
+    f.rxEpoch = v;
+    if (!num(fields[4], 0, 1023, v)) return false;
+    f.svid = static_cast<int>(v);
+    if (!num(fields[5], 0, 63, v)) return false;
+    f.mt = static_cast<int>(v);
+    if (!detail::parseHexStrict(fields[6], f.flags)) return false;
+    if (!detail::parseHex63(fields[7], f.raw)) return false;
+    int mtInRaw = (f.raw[1] >> 2) & 0x3F;
+    if (mtInRaw != f.mt) return false;  // envelope must agree with payload
   }
   out = f;
   return true;
@@ -324,6 +390,11 @@ struct Mt44 {
   std::array<uint8_t, 9> ex11{};    // 68-bit overseas area, raw
   int vn = 0;
   bool test = false;  // a1==0, hazard 13/113, or Japan instruction 126/136
+  // Which field(s) made it a test ("A1=0", "A4=13", "A11=126",
+  // comma-joined when several), "" when not a test.  Logged by
+  // the caller so a [[TEST]] prefix is always explainable from
+  // the log alone (2026-12-22 audit).  Static storage only.
+  const char* test_reason = "";
   bool empty = false; // CAMF+EM all zero (null DCX)
 };
 
@@ -355,8 +426,29 @@ inline bool decodeMt44(const std::array<uint8_t, 32>& b, Mt44& m) {
              m.a9 == 0 && m.a10 == 0 && m.a11 == 0 && m.a12 == 0 &&
              m.a13 == 0 && m.a14 == 0 && m.a15 == 0 && m.a16 == 0 &&
              m.a17 == 0 && m.a18 == 0 && m.ex9 == 0);
-  m.test = (m.a1 == 0) || m.a4 == 13 || m.a4 == 113 ||
-           (m.a2 == 111 && (m.a11 == 126 || m.a11 == 136));
+  // Test judgement (protocol-v0.1.md sec. 5): A1=0 is the test
+  // message type, A4=13/113 are test hazard types and Japan
+  // A11=126/136 are test instructions.  The protocol states no
+  // precedence for a conflicting frame (e.g. A1=1 alert carrying
+  // a test instruction), so any test marker keeps [[TEST]]: a
+  // test instruction must never go out as a real alert.  The
+  // reason is recorded for the log.
+  {
+    const bool by_a1 = (m.a1 == 0);
+    const bool by_a4 = (m.a4 == 13 || m.a4 == 113);
+    const bool by_a11 =
+        (m.a2 == 111 && (m.a11 == 126 || m.a11 == 136));
+    m.test = by_a1 || by_a4 || by_a11;
+    m.test_reason =
+        by_a1 && by_a4 && by_a11 ? "A1=0,A4-test,A11-test"
+        : by_a1 && by_a4         ? "A1=0,A4-test"
+        : by_a1 && by_a11        ? "A1=0,A11-test"
+        : by_a4 && by_a11        ? "A4-test,A11-test"
+        : by_a1                  ? "A1=0"
+        : by_a4                  ? "A4-test"
+        : by_a11                 ? "A11-test"
+                                 : "";
+  }
   return true;
 }
 
@@ -454,6 +546,14 @@ class ExactDedup {
     ring_[next_] = {k, subject, nowSec, nowSec, true};
     next_ = (next_ + 1) % kCapacity;
     return true;
+  }
+  // Forget one frame's entry (queue-drop rollback: the frame
+  // was recorded as sent but never entered the send queue, so a
+  // later repeat must emit, not read as a retransmission).
+  void forget(const Frame& f) {
+    ExactKey k = exactKey(f);
+    for (auto& e : ring_)
+      if (e.used && e.key == k) e.used = false;
   }
   // Persistent sent-state (2026-12-17, YNGMT: marine burst on
   // every reboot is dangerous).  One line per entry.
@@ -617,14 +717,48 @@ inline std::string subjectKey(const Mt43& m) {
   }
 }
 
-inline std::string contentKey(const Mt44& m) {
-  // IS-QZSS-DCX-004 alert identity: A2+A3+A4 (+EX1 for L-ALERT/local).
+// MT44 subject identity: the alert whose content can change
+// (IS-QZSS-DCX-004 A2+A3+A4, +EX1 municipality for L-ALERT /
+// local government).  The arbiter compares content keys within
+// one subject, so this stays narrow.
+inline std::string subjectKey(const Mt44& m) {
   char buf[96];
   if (m.a2 == 111 && (m.a3 == 1 || m.a3 == 4))
     std::snprintf(buf, sizeof(buf), "mt44|%d|%d|%d|ex1=%d", m.a2, m.a3, m.a4, m.ex1);
   else
     std::snprintf(buf, sizeof(buf), "mt44|%d|%d|%d", m.a2, m.a3, m.a4);
   return buf;
+}
+
+// MT44 content key: every CAMF/EM field that can change the
+// rendered report.  The previous A2+A3+A4(+EX1) key silently
+// discarded severity (A5), instruction (A11), target area
+// (EX9/EX11) and onset (A7) changes as duplicates
+// (2026-12-22 audit).  SDMT/SDM (transmission status churn)
+// are the only fields left out; Vn is included because it
+// changes the rendered prefix.  EX1..EX11 overlap in the EM
+// bits by interpretation; including all of them is redundant
+// but deterministic, so any EM bit change changes the key.
+inline std::string contentKey(const Mt44& m) {
+  char buf[384];
+  std::snprintf(
+      buf, sizeof(buf),
+      "mt44|a1=%d|a2=%d|a3=%d|a4=%d|a5=%d|a6=%d|a7=%d|a8=%d|"
+      "a9=%d|a10=%d|a11=%d|a12=%d|a13=%d|a14=%d|a15=%d|a16=%d|"
+      "a17=%d|a18=%d|ex1=%d|ex2=%d|ex3=%d|ex4=%d|ex5=%d|ex6=%d|"
+      "ex7=%d|ex8=%d|ex9=%llu|vn=%d",
+      m.a1, m.a2, m.a3, m.a4, m.a5, m.a6, m.a7, m.a8, m.a9,
+      m.a10, m.a11, m.a12, m.a13, m.a14, m.a15, m.a16, m.a17,
+      m.a18, m.ex1, m.ex2, m.ex3, m.ex4, m.ex5, m.ex6, m.ex7,
+      m.ex8, static_cast<unsigned long long>(m.ex9), m.vn);
+  std::string key = buf;
+  key += "|ex11=";
+  char hex[4];
+  for (uint8_t b : m.ex11) {
+    std::snprintf(hex, sizeof(hex), "%02x", b);
+    key += hex;
+  }
+  return key;
 }
 
 // Categories with no (or no equivalent) network path in JPEQ: the satellite
@@ -677,6 +811,11 @@ class Arbiter {
   Decision offer(Source src, int dc, const std::string& key, bool isUpdate,
                  int64_t nowSec) {
     return offer(src, dc, key, key, isUpdate, nowSec);
+  }
+  // Forget one subject (queue-drop rollback, as ExactDedup).
+  void forget(const std::string& subject) {
+    for (auto& e : ring_)
+      if (e.used && e.subject == subject) e.used = false;
   }
   std::string serializeState() const {
     std::string o; char buf[32];

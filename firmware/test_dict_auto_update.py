@@ -166,3 +166,73 @@ class TestDictAutoUpdate(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestCollectIdempotent(unittest.TestCase):
+    def test_triple_forms_merge_and_rescan_is_idempotent(self):
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            logs = td / "logs"
+            logs.mkdir()
+            line = "[MW] <Lv.2> Gale: Marine forecast region (code 1024)"
+            (logs / "a.log").write_text(
+                "2026-12-20 06:05:03 [WARNING] system: [unknown] "
+                f"衛星 MT43 Dc14 {line}\n"
+                "2026-12-20 06:05:04 [INFO] send: [tx] prio=5 "
+                f"kind=1 id=00000001 tg=1 chunk=1/1 wait_s=0 "
+                f"send_ms=1 lora=OK mqtt=Q discord=Q {line}\n"
+                "2026-12-20 07:05:03 [WARNING] system: [unknown] "
+                f"衛星 MT43 Dc14 {line}\n",
+                encoding="utf-8")
+            reg = td / "registry.json"
+            total, new = d.collect(logs, reg)
+            self.assertEqual((total, new), (1, 1))
+            first = reg.read_text(encoding="utf-8")
+            entry = list(json.loads(first).values())[0]
+            self.assertEqual(entry["count"], 2)
+            self.assertEqual(entry["route"], "satellite")
+            self.assertEqual(entry["category"], "MT43 Dc14")
+            self.assertEqual(entry["line"], line)
+            # Hourly rescan of the same logs changes nothing.
+            total, new = d.collect(logs, reg)
+            self.assertEqual((total, new), (1, 0))
+            self.assertEqual(reg.read_text(encoding="utf-8"), first)
+
+    def test_legacy_registry_normalised(self):
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            logs = td / "logs"
+            logs.mkdir()
+            line = "[MW] Gale (code 1024)"
+            (logs / "a.log").write_text(
+                "2026-12-20 06:05:03 [WARNING] system: [unknown] "
+                f"衛星 MT43 Dc14 {line}\n", encoding="utf-8")
+            reg = td / "registry.json"
+            reg.write_text(json.dumps({
+                "code|" + line: {
+                    "kind": "code", "route": "network",
+                    "category": None, "line": line, "count": 48,
+                    "status": "pending", "first_seen": "",
+                    "last_seen": ""},
+                "code|mqtt=Q discord=Q " + line: {
+                    "kind": "code", "route": "network",
+                    "category": "", "line": "mqtt=Q discord=Q " + line,
+                    "count": 50, "status": "candidate_presented",
+                    "first_seen": "", "last_seen": ""},
+                "code|2026-12-20 06:05:03 [WARNING] system: "
+                "[unknown] 衛星 MT43 Dc14 " + line: {
+                    "kind": "code", "route": "network",
+                    "category": "", "count": 96,
+                    "line": "2026-12-20 06:05:03 [WARNING] system: "
+                            "[unknown] 衛星 MT43 Dc14 " + line,
+                    "status": "pending", "first_seen": "",
+                    "last_seen": ""},
+            }), encoding="utf-8")
+            total, new = d.collect(logs, reg)
+            self.assertEqual((total, new), (1, 0))
+            entry = list(json.loads(
+                reg.read_text(encoding="utf-8")).values())[0]
+            self.assertEqual(entry["count"], 1)
+            self.assertEqual(entry["route"], "satellite")
+            self.assertEqual(entry["category"], "MT43 Dc14")
+            self.assertEqual(entry["status"], "candidate_presented")

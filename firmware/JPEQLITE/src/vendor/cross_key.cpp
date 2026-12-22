@@ -744,6 +744,17 @@ std::string stateUnesc(const std::string& s) {
 }
 }  // namespace
 
+void CrossArbiter::forgetIdentity(const CrossIdentity& id) {
+  for (const auto& facet : id.facets) {
+    entries_.erase(
+        std::remove_if(entries_.begin(), entries_.end(),
+                       [&](const Entry& e) {
+                         return e.subject == facet.subject;
+                       }),
+        entries_.end());
+  }
+}
+
 std::string CrossArbiter::serializeState() const {
   std::string o; char buf[40];
   for (const auto& e : entries_)

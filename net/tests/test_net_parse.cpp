@@ -9,6 +9,7 @@
 
 #include "jpeq_lite/dictionary.hpp"
 #include "jpeq_lite/net_parse.h"
+#include "jpeq_lite/weather_state.h"
 
 using namespace jpeq_lite;
 
@@ -178,16 +179,19 @@ int main(int argc, char** argv) {
                "551 rejects oversize input");
   }
 
-  // ---- Wolfx jma_eq: same identity as 551 for the same quake
+  // ---- Wolfx jma_eqlist: same identity as 551 for the same
+  // quake (the single jma_eq form this test used was replaced
+  // by the eqlist route; found stale 2026-12-22).
   {
-    auto parsed = parseWolfxEq(
-        "{\"type\":\"jma_eq\",\"eventId\":\"eq-1\","
-        "\"originTime\":\"2026/12/08 14:09:00\","
-        "\"earthquake\":{\"maxScale\":50,\"hypocenter\":"
-        "{\"name\":\"千葉県北東部\",\"magnitude\":6.1,\"depth\":40,"
-        "\"latitude\":35.6,\"longitude\":140.1}},\"points\":[]}");
-    expectTrue(parsed.has_value(), "jma_eq parses");
-    expectEq(facetSummary(parsed->report.cross),
+    auto list = parseWolfxEqList(
+        "{\"No1\":{\"EventID\":\"eq-1\","
+        "\"time_full\":\"2026/12/08 14:09:00\","
+        "\"location\":\"千葉県北東部\",\"magnitude\":\"6.1\","
+        "\"shindo\":\"5+\",\"depth\":\"40\","
+        "\"latitude\":\"35.6\",\"longitude\":\"140.1\","
+        "\"info\":\"\"}}");
+    expectTrue(list.size() == 1, "jma_eqlist parses");
+    expectEq(facetSummary(list[0].report.cross),
              "eq|12/08 05:09|ep340/hypo=ma61;"
              "eqint|12/08 05:09/int=i5+",
              "jma_eq identity equals 551 identity");
@@ -494,9 +498,45 @@ int main(int argc, char** argv) {
     auto parsed = parseR8Json(r8, 130000);
     expectTrue(parsed.has_value() && parsed->areas.size() == 1 &&
                    parsed->areas[0].areaCode == 130010 &&
-                   parsed->areas[0].kindCodes.size() == 1 &&
-                   parsed->areas[0].kindCodes[0] == 33,
-               "R8: office filter + later element overwrites");
+                   parsed->areas[0].kindCodes.size() == 2 &&
+                   parsed->areas[0].kindCodes[0] == 3 &&
+                   parsed->areas[0].kindCodes[1] == 33,
+               "R8: office filter + kinds union across elements");
+    // Regression 2026-12-18 Shonai: R8 elements are per
+    // phenomenon family.  The newer wave element (06:50,
+    // code 07) must not erase the storm kind (04:53, code
+    // 05) from its own element, array order must not matter,
+    // a codeless none entry clears nothing, and a newer
+    // coded 解除 lifts only its own kind (code 12 here).
+    const char* r8_shonai =
+        "[{\"reportDatetime\":\"2026-12-18T06:50:00+09:00\","
+        "\"warning\":{\"class10Items\":[{\"areaCode\":\"060030\","
+        "\"kinds\":[{\"code\":\"07\",\"status\":\"発表\"}]}]}},"
+        "{\"reportDatetime\":\"2026-12-18T04:53:00+09:00\","
+        "\"warning\":{\"class10Items\":[{\"areaCode\":\"060030\","
+        "\"kinds\":[{\"code\":\"05\",\"status\":\"継続\"},"
+        "{\"code\":\"12\",\"status\":\"継続\"}]}]}},"
+        "{\"reportDatetime\":\"2026-12-18T07:04:00+09:00\","
+        "\"warning\":{\"class10Items\":[{\"areaCode\":\"060030\","
+        "\"kinds\":[{\"code\":\"12\",\"status\":\"解除\"}]},"
+        "{\"areaCode\":\"060010\",\"kinds\":"
+        "[{\"status\":\"発表警報・注意報はなし\"}]}]}}]";
+    auto shonai = parseR8Json(r8_shonai, 60000);
+    expectTrue(shonai.has_value() && shonai->areas.size() == 1 &&
+                   shonai->areas[0].areaCode == 60030 &&
+                   shonai->areas[0].kindCodes.size() == 2 &&
+                   shonai->areas[0].kindCodes[0] == 5 &&
+                   shonai->areas[0].kindCodes[1] == 7,
+               "R8: Shonai storm survives newer wave element");
+    // Same state through WeatherStateTable: no false lifted.
+    if (shonai) {
+      WeatherStateTable w;
+      w.seedWithoutSend(shonai->areas, 2000000000);
+      w.apply(shonai->areas, 2000000060);
+      expectTrue(w.pendingLiftedCount() == 0 &&
+                     w.kindsOf(60030).size() == 2,
+                 "R8: Shonai re-poll produces no lifted");
+    }
     expectTrue(parsed && parsed->latest_epoch > 0, "R8: latest epoch");
     expectTrue(!parseR8Json("[{\"reportDatetime\":", 130000).has_value(),
                "R8: malformed rejected");
@@ -552,7 +592,7 @@ int main(int argc, char** argv) {
         "<Headline><Text>南海トラフ地震臨時情報（巨大地震警戒）"
         "を発表しました。調査中です。</Text></Headline></Head>"
         "<Body/></Report>";
-    auto mega = parseVxseMegaquake(vxse62, false);
+    auto mega = parseMegaquake(vxse62, false);
     expectTrue(mega.has_value() && !mega->unknown_headline,
                "VXSE62 headline parsed");
     auto lines = megaquakeLines(*mega, "2026/12/13 19:05");

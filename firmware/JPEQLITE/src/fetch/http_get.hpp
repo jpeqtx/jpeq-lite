@@ -476,6 +476,88 @@ inline bool fetchSweepShouldAbort(int consecutive_tls_oom_failures) {
   return consecutive_tls_oom_failures >= kFetchSweepTlsOomAbortAfter;
 }
 
+// Exponential backoff for a failing fetch host (2026-12-22
+// audit: JMA feed/R8 fetch failed on TLS heap exhaustion for
+// ~41 hours at full cadence, ~500 failure log lines/hour,
+// with no self-recovery spacing).  Consecutive transport
+// failures stretch the retry interval 60s -> 120s -> 240s ->
+// 300s (cap); any success resets it.  The cap keeps a
+// recovered network path noticed within 5 minutes, and the
+// spacing stops repeated TLS handshakes into a starved heap
+// from keeping it fragmented.  Pure logic; host-tested.
+class FetchBackoff {
+ public:
+  static constexpr uint32_t kBaseMs = 60000;
+  static constexpr uint32_t kCapMs = 300000;
+
+  bool allows(uint32_t now_ms) const {
+    return failures_ == 0 ||
+           static_cast<int32_t>(now_ms - next_allowed_ms_) >= 0;
+  }
+  void note_failure(uint32_t now_ms) {
+    ++failures_;
+    uint32_t delay = kBaseMs;
+    for (uint32_t i = 1; i < failures_ && delay < kCapMs; ++i) {
+      delay *= 2;
+      if (delay > kCapMs) delay = kCapMs;
+    }
+    next_allowed_ms_ = now_ms + delay;
+  }
+  void note_success() {
+    failures_ = 0;
+    next_allowed_ms_ = 0;
+  }
+  uint32_t failures() const { return failures_; }
+  uint32_t remaining_ms(uint32_t now_ms) const {
+    if (allows(now_ms)) return 0;
+    return next_allowed_ms_ - now_ms;
+  }
+
+ private:
+  uint32_t failures_ = 0;
+  uint32_t next_allowed_ms_ = 0;
+};
+
+// Aggregates repetitive fetch-failure log lines: the first
+// failure logs at once, then at most one summary per period
+// carrying the suppressed count.  A success after failures
+// also logs once (recovery), so the record shows the outage
+// span without ~500 lines/hour (2026-12-22 audit).
+class FetchLogGate {
+ public:
+  explicit FetchLogGate(uint32_t period_ms = 600000)
+      : period_ms_(period_ms) {}
+  bool should_log_failure(uint32_t now_ms) {
+    ++total_failures_;
+    if (!started_ || now_ms - last_log_ms_ >= period_ms_) {
+      started_ = true;
+      last_log_ms_ = now_ms;
+      last_suppressed_ = suppressed_;
+      suppressed_ = 0;
+      return true;
+    }
+    ++suppressed_;
+    return false;
+  }
+  // True once, on the first success after any failure.
+  bool should_log_recovery() {
+    if (total_failures_ == 0) return false;
+    total_failures_ = 0;
+    suppressed_ = 0;
+    started_ = false;
+    return true;
+  }
+  uint32_t suppressed() const { return last_suppressed_; }
+
+ private:
+  uint32_t period_ms_;
+  bool started_ = false;
+  uint32_t last_log_ms_ = 0;
+  uint32_t suppressed_ = 0;
+  uint32_t last_suppressed_ = 0;
+  uint32_t total_failures_ = 0;
+};
+
 // Simultaneous EEW hold (2026-12-17): P2PQuake and Wolfx are both
 // held, first arrival wins, and the shared EewGate dedup
 // (eventId:serial, the same JMA event id on both routes) drops
@@ -647,10 +729,13 @@ class HttpSession {
   ~HttpSession() { close(); }
 
   void close() {
-    if (open_) {
-      tls_client_.stop();
-      plain_client_.stop();
-    }
+    // Always stop() both clients, open or not: a FAILED
+    // connect/handshake leaves open_ false, and skipping
+    // stop() then leaks the mbedTLS context and its buffers
+    // on every failed attempt -- the heap-starvation spiral
+    // behind the 41-hour fetch outage (2026-12-22 audit).
+    tls_client_.stop();
+    plain_client_.stop();
     open_ = false;
     host_.clear();
   }

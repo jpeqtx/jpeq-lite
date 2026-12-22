@@ -830,19 +830,40 @@ inline ParseResult parseJson(const std::string& text) {
     }
   }
   for (auto& [key, v] : deferred_ota) {
+    // 2026-12-18: old PC LAN address moved .104 -> .105; a
+    // pre-v5 saved URL whose HOST is the old address points
+    // at another host and OTA fails kConnect (error=3).
+    // Host part only: the old address appearing in a path or
+    // as a prefix of a longer host must not match
+    // (2026-12-22 audit).
+    auto url_host_is = [](const std::string& url,
+                          const char* host) {
+      size_t scheme = url.find("://");
+      if (scheme == std::string::npos) return false;
+      size_t begin = scheme + 3;
+      size_t end = url.find_first_of(":/", begin);
+      if (end == std::string::npos) end = url.size();
+      return url.compare(begin, end - begin, host) == 0;
+    };
+    bool old_host_url =
+        key == "OTA_MANIFEST_URL" &&
+        v.type == Value::Type::kString &&
+        url_host_is(v.s, "192.168.10.111");
     bool unset_default =
         (key == "OTA_MANIFEST_URL" &&
-         v.type == Value::Type::kString &&
-         (v.s.empty() ||
-          // 2026-12-18: old PC LAN address moved .104 -> .105;
-          // a pre-v5 saved .104 URL points at another host and
-          // OTA fails kConnect (error=3).  Keep the new default.
-          (!(version_seen && cfg.config_version >= 5) &&
-           v.s.find("192.168.10.111") != std::string::npos))) ||
+         v.type == Value::Type::kString && v.s.empty()) ||
         (key == "OTA_AUTO_APPLY" &&
          v.type == Value::Type::kBool && !v.b);
-    if (unset_default &&
-        !(version_seen && cfg.config_version >= 4)) {
+    if (old_host_url &&
+        !(version_seen && cfg.config_version >= 5)) {
+      // Pre-version-5 old-host URL: keep the new default.
+      // (The version-4 gate below previously let a version-4
+      // file's old URL through -- 2026-12-22 audit.)
+      r.errors.push_back(key +
+                         " old-host URL in pre-version-5 "
+                         "config; default kept");
+    } else if (unset_default &&
+               !(version_seen && cfg.config_version >= 4)) {
       // Pre-version-4 empty/false was the unset default; keep
       // the send_config.h default instead of disabling OTA.
       r.errors.push_back(key +

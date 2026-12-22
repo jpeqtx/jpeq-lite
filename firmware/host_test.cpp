@@ -640,6 +640,117 @@ int main(int argc, char** argv) {
     CHECK(!pipe.pop().has_value());
   }
 
+  // ---- MT44 content change emits; unchanged repeat does not
+  // (2026-12-22 audit: severity/instruction/target/onset
+  // changes were discarded as duplicates by the narrow key).
+  {
+    Pipeline cpipe(&dcr_dict);
+    auto mt44_frame = [&](int severity, int instruction,
+                          uint64_t ex9, int seq) {
+      Builder b;
+      b.put(0, 8, 0x9A).put(8, 6, 44)
+        .put(24, 2, 1).put(26, 9, 111).put(35, 5, 1)
+        .put(40, 7, 74).put(47, 2, severity)
+        .put(70, 10, instruction)
+        .put(146, 1, 0).put(147, 64, ex9)
+        .put(214, 6, 1);
+      dcr::Frame fr;
+      CHECK(dcr::parseLine(
+          dcr1_line(b, 44, seq, kEpoch + 700, 57, 0), fr));
+      return fr;
+    };
+    uint64_t ex9a = uint64_t(43) << 56;
+    uint64_t ex9b = uint64_t(44) << 56;
+    CHECK(cpipe.offer_satellite_frame(
+              mt44_frame(2, 100, ex9a, 20), kEpoch + 700) ==
+          OfferResult::kQueued);
+    while (cpipe.pop()) {}
+    // Identical repeat: exact duplicate.
+    CHECK(cpipe.offer_satellite_frame(
+              mt44_frame(2, 100, ex9a, 21), kEpoch + 704) ==
+          OfferResult::kSuppressedExactDup);
+    // Severity change emits.
+    CHECK(cpipe.offer_satellite_frame(
+              mt44_frame(3, 100, ex9a, 22), kEpoch + 708) ==
+          OfferResult::kQueued);
+    while (cpipe.pop()) {}
+    // Instruction change emits.
+    CHECK(cpipe.offer_satellite_frame(
+              mt44_frame(3, 101, ex9a, 23), kEpoch + 712) ==
+          OfferResult::kQueued);
+    while (cpipe.pop()) {}
+    // Target-area change emits.
+    CHECK(cpipe.offer_satellite_frame(
+              mt44_frame(3, 101, ex9b, 24), kEpoch + 716) ==
+          OfferResult::kQueued);
+    while (cpipe.pop()) {}
+    // Back to the earlier content emits again (not a dup).
+    CHECK(cpipe.offer_satellite_frame(
+              mt44_frame(2, 100, ex9a, 25), kEpoch + 720) ==
+          OfferResult::kQueued);
+    while (cpipe.pop()) {}
+  }
+  // ---- Foreign MT44: normal priority, not ENABLE_JALERT-gated
+  // (2026-12-22 audit: provider alone decided both).
+  {
+    Pipeline fpipe(&dcr_dict);
+    auto cfg = jpeq_lite::runtime_config::defaults();
+    cfg.enable_jalert = false;
+    fpipe.set_runtime_config(cfg);
+    Builder fb;
+    fb.put(0, 8, 0x9A).put(8, 6, 44)
+      .put(24, 2, 1).put(26, 9, 840).put(35, 5, 2)
+      .put(40, 7, 40).put(47, 2, 3).put(70, 10, 100)
+      .put(214, 6, 1);
+    dcr::Frame fr;
+    CHECK(dcr::parseLine(dcr1_line(fb, 44, 30, kEpoch + 800, 57, 0),
+                         fr));
+    CHECK(fpipe.offer_satellite_frame(fr, kEpoch + 800) ==
+          OfferResult::kQueued);
+    item = fpipe.pop();
+    CHECK(item.has_value() &&
+          item->priority == jpeq_lite::priority::kNormalOther);
+    while (fpipe.pop()) {}
+    // Japan provider 2 with ENABLE_JALERT off is disabled.
+    Builder jb;
+    jb.put(0, 8, 0x9A).put(8, 6, 44)
+      .put(24, 2, 1).put(26, 9, 111).put(35, 5, 2)
+      .put(40, 7, 40).put(47, 2, 3).put(70, 10, 100)
+      .put(214, 6, 1);
+    CHECK(dcr::parseLine(dcr1_line(jb, 44, 31, kEpoch + 804, 57, 0),
+                         fr));
+    CHECK(fpipe.offer_satellite_frame(fr, kEpoch + 804) ==
+          OfferResult::kDisabled);
+  }
+  // ---- Queue-drop rollback (2026-12-22 audit): a report that
+  // never entered the send queue must not stay marked sent.
+  {
+    Pipeline qpipe(&dcr_dict);
+    for (int i = 0; i < 2200; ++i) {
+      char text[64];
+      std::snprintf(text, sizeof(text), "[WX] filler %d", i);
+      qpipe.offer_network_text(text,
+                               jpeq_lite::priority::kNormalWeather,
+                               kEpoch + 900);
+    }
+    CHECK(qpipe.queue_size() == 2200);
+    Builder fb;
+    fb.put(0, 8, 0x9A).put(8, 6, 44)
+      .put(24, 2, 1).put(26, 9, 840).put(35, 5, 2)
+      .put(40, 7, 40).put(47, 2, 3).put(70, 10, 100)
+      .put(214, 6, 1);
+    dcr::Frame fr;
+    CHECK(dcr::parseLine(dcr1_line(fb, 44, 40, kEpoch + 900, 57, 0),
+                         fr));
+    CHECK(qpipe.offer_satellite_frame(fr, kEpoch + 900) ==
+          OfferResult::kNothingQueued);
+    while (qpipe.pop()) {}
+    // The same frame now queues: state was rolled back.
+    CHECK(qpipe.offer_satellite_frame(fr, kEpoch + 904) ==
+          OfferResult::kQueued);
+    while (qpipe.pop()) {}
+  }
+
   // ---- net: EEW parse + gate (duplicate dropped, cancel always sent)
   const char* eew_json =
       "{\"code\":556,\"_id\":\"ev1\",\"issue\":{\"eventId\":\"ev1\","
@@ -960,7 +1071,8 @@ int main(int argc, char** argv) {
     // status form (unchanged shape, "|" separators, no tag).
     const char* sch_tx =
         "[[SCH_TX]] <ALL WORKING>|LoRa:ACTIVE|MQTT:ACTIVE|"
-        "Discord:ACTIVE|EQ Intensity:EEW \xe2\x89\xa5 3, EQ \xe2\x89\xa5 "
+        "Discord:ACTIVE|FETCH:ACTIVE|SATELLITE:ACTIVE|"
+        "EQ Intensity:EEW \xe2\x89\xa5 3, EQ \xe2\x89\xa5 "
         "1|TSUNAMI WR:ACTIVE|MEGAQUAKE:ACTIVE|WEATHER WR:Lv."
         "\xe2\x89\xa5 3|J-ALERT:ACTIVE";
     auto patterns = build_test_all_patterns(

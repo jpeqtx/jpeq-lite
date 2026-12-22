@@ -135,7 +135,10 @@ static void testEewGate() {
   edge.serial = 1;
   edge.maxScale = 30;
   CHECK(gate.evaluate(edge, 1004.5) == EewGate::Decision::kSend);
-  // Cancel bypasses dedup/filter and always sends, even unseen.
+  // Cancel bypasses dedup/filter for an event this unit sent.
+  // A cancel for a never-sent event is dropped (empty quote;
+  // see EewGate::evaluate) -- the expectation below was stale
+  // against that settled behaviour (found 2026-12-22).
   EewEvent cancel = ev;
   cancel.isCancel = true;
   cancel.maxScale = 0;
@@ -143,7 +146,8 @@ static void testEewGate() {
   EewEvent unseenCancel;
   unseenCancel.eventId = "never-seen";
   unseenCancel.isCancel = true;
-  CHECK(gate.evaluate(unseenCancel, 1006) == EewGate::Decision::kSendCancel);
+  CHECK(gate.evaluate(unseenCancel, 1006) ==
+        EewGate::Decision::kDropDuplicate);
   // Invalid payload dropped.
   EewEvent invalid;
   CHECK(gate.evaluate(invalid, 1007) == EewGate::Decision::kDropInvalid);

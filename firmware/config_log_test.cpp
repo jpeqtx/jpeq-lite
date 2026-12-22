@@ -67,7 +67,7 @@ int main() {
   // #msg allowlist default: YN_3 only (YN_R id unconfirmed,
   // deliberately not guessed -- see runtime_config.hpp).
   CHECK(std::string(d.msg_allowed_nodes) == "!1457070d");
-  CHECK(d.config_version == 4);
+  CHECK(d.config_version == 5);
 
   // ---- empty object / missing keys keep defaults ----
   {
@@ -272,21 +272,21 @@ int main() {
   {
     auto r = rc::parseJson(
         "{\"ENABLE_RELAY\":false,\"OTA_AUTO_APPLY\":true,"
-        "\"OTA_MANIFEST_URL\":\"http://192.168.10.111:8765/manifest.json\"}");
+        "\"OTA_MANIFEST_URL\":\"http://192.0.2.111:8765/manifest.json\"}");
     CHECK(!r.malformed && r.errors.empty() && r.applied == 3);
     CHECK(!r.config.enable_relay && r.config.ota_auto_apply);
     CHECK(std::string(r.config.ota_manifest_url) ==
-          "http://192.168.10.111:8765/manifest.json");
+          "http://192.0.2.111:8765/manifest.json");
     // Round-trip carries the string key.
     auto r2 = rc::parseJson(rc::toJson(r.config));
     CHECK(!r2.malformed && r2.errors.empty());
     CHECK(rc::equal(r2.config, r.config));
     // Rejected URLs: userinfo, non-http scheme, spaces, fragment.
     for (const char* bad :
-         {"http://user:pass@192.168.10.111/m.json",
-          "ftp://192.168.10.111/m.json",
-          "http://192.168.10.111/m.json#frag",
-          "192.168.10.111/m.json", "http:///m.json"}) {
+         {"http://user:pass@192.0.2.111/m.json",
+          "ftp://192.0.2.111/m.json",
+          "http://192.0.2.111/m.json#frag",
+          "192.0.2.111/m.json", "http:///m.json"}) {
       std::string json = "{\"OTA_MANIFEST_URL\":\"";
       json += bad;
       json += "\"}";
@@ -294,9 +294,41 @@ int main() {
       CHECK(rb.applied == 0);
       CHECK(rb.config.ota_manifest_url[0] == '\0');
     }
-    // Empty string is the disabled form and applies.
+    // Empty string with no CONFIG_VERSION is the pre-version-4
+    // unset default: the built-in default is kept and the key
+    // is not applied (2026-12-22 audit; this expectation was
+    // stale).  At version 5 the empty disabled form applies.
     auto re = rc::parseJson("{\"OTA_MANIFEST_URL\":\"\"}");
-    CHECK(re.applied == 1 && re.config.ota_manifest_url[0] == '\0');
+    CHECK(re.applied == 0 && re.config.ota_manifest_url[0] == '\0');
+    auto re5 = rc::parseJson(
+        "{\"CONFIG_VERSION\":5,\"OTA_MANIFEST_URL\":\"\"}");
+    CHECK(re5.applied == 2 && re5.config.ota_manifest_url[0] == '\0');
+    // Old-host OTA URL migration (pre-version-5): a version-4
+    // file still carrying the old LAN host must migrate to the
+    // default, not apply the stale URL.
+    auto old_host4 = rc::parseJson(
+        "{\"CONFIG_VERSION\":4,\"OTA_MANIFEST_URL\":"
+        "\"http://192.168.10.111:8766/ota/manifest.json\"}");
+    CHECK(old_host4.config.ota_manifest_url[0] == '\0');
+    CHECK(hasError(old_host4, "OTA_MANIFEST_URL"));
+    // Version 5: the operator's URL is respected as-is.
+    auto old_host5 = rc::parseJson(
+        "{\"CONFIG_VERSION\":5,\"OTA_MANIFEST_URL\":"
+        "\"http://192.168.10.111:8766/ota/manifest.json\"}");
+    CHECK(std::string(old_host5.config.ota_manifest_url) ==
+          "http://192.168.10.111:8766/ota/manifest.json");
+    // Host-part matching only: old address in the path, or as
+    // a prefix of a longer host, is not the old host.
+    auto path_old = rc::parseJson(
+        "{\"CONFIG_VERSION\":4,\"OTA_MANIFEST_URL\":"
+        "\"http://192.0.2.1/192.168.10.111/manifest.json\"}");
+    CHECK(std::string(path_old.config.ota_manifest_url) ==
+          "http://192.0.2.1/192.168.10.111/manifest.json");
+    auto longer_host = rc::parseJson(
+        "{\"CONFIG_VERSION\":4,\"OTA_MANIFEST_URL\":"
+        "\"http://192.168.10.111.example.com/manifest.json\"}");
+    CHECK(std::string(longer_host.config.ota_manifest_url) ==
+          "http://192.168.10.111.example.com/manifest.json");
     // Serial: set, then "-" clears.
     rc::Value v;
     std::string err;
@@ -328,7 +360,7 @@ int main() {
         "{\"CONFIG_VERSION\":2,\"MSG_ALLOWED_NODES\":\"\"}");
     CHECK(std::string(old.config.msg_allowed_nodes) ==
           "!1457070d");
-    CHECK(old.config.config_version == 4);
+    CHECK(old.config.config_version == 5);
     auto nover = rc::parseJson("{\"MSG_ALLOWED_NODES\":\"\"}");
     CHECK(std::string(nover.config.msg_allowed_nodes) ==
           "!1457070d");
@@ -364,7 +396,7 @@ int main() {
         "\"OTA_AUTO_APPLY\":false}");
     CHECK(ota_old.config.ota_manifest_url[0] == '\0' &&
           !ota_old.config.ota_auto_apply);
-    CHECK(ota_old.config.config_version == 4);
+    CHECK(ota_old.config.config_version == 5);
     CHECK(hasError(ota_old, "OTA_MANIFEST_URL"));
     auto ota_set = rc::parseJson(
         "{\"CONFIG_VERSION\":3,\"OTA_MANIFEST_URL\":"

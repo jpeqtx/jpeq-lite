@@ -64,8 +64,22 @@ class RawFrameLogGate {
     uint32_t hash = 2166136261u;
     for (size_t i = 0; i < frame.raw.size(); ++i) {
       uint8_t b = frame.raw[i];
-      if (i == 1) b &= 0xFC;  // mask SDMT/SDM: status churn only
-      if (i == 2) b = 0;
+      if (frame.mt == 44) {
+        // MT44: SD (SDMT/SDM, bits 14-23) is transmission
+        // status churn; mask it so the same alert in status
+        // form does not log again.
+        if (i == 1) b &= 0xFC;
+        if (i == 2) b = 0;
+      } else {
+        // MT43: byte 2 carries Rc/Dc/announcement-time bits --
+        // real content.  The shared MT44 mask zeroed it, so
+        // MT43 frames differing only there collided and the
+        // later raw frame was never logged (2026-12-22
+        // audit).  Only the per-transmission counter (byte 27
+        // low 2 bits + byte 28, as exactKey masks) is churn.
+        if (i == 27) b &= 0xFC;
+        if (i == 28) b = 0;
+      }
       hash ^= b;
       hash *= 16777619u;
     }

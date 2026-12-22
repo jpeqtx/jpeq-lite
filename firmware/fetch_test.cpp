@@ -480,6 +480,37 @@ static void testFetchSessionBudget() {
   CHECK(wolfxMayConnect(false, 0xFFFFFFF0u, 100u));
 }
 
+static void testFetchBackoffAndLogGate() {
+  using namespace jpeq_fetch;
+  FetchBackoff b;
+  CHECK(b.allows(0));
+  b.note_failure(0);
+  CHECK(b.failures() == 1);
+  CHECK(!b.allows(59999));
+  CHECK(b.allows(60000));
+  b.note_failure(60000);
+  CHECK(!b.allows(60000 + 119999));
+  CHECK(b.allows(60000 + 120000));
+  b.note_failure(180000);
+  CHECK(b.remaining_ms(180000) == 240000);
+  b.note_failure(420000);
+  CHECK(b.remaining_ms(420000) == 300000);  // cap
+  b.note_failure(720000);
+  CHECK(b.remaining_ms(720000) == 300000);  // stays capped
+  b.note_success();
+  CHECK(b.failures() == 0 && b.allows(720000));
+  // Log gate: first, then one summary per period, recovery once.
+  FetchLogGate g(600000);
+  CHECK(g.should_log_failure(0));
+  CHECK(!g.should_log_failure(1000));
+  CHECK(!g.should_log_failure(2000));
+  CHECK(g.should_log_failure(600000));
+  CHECK(g.suppressed() == 2);
+  CHECK(g.should_log_recovery());
+  CHECK(!g.should_log_recovery());
+  CHECK(g.should_log_failure(601000));  // new outage logs at once
+}
+
 int main() {
   testWsEncodeDecodeRoundTrip();
   testWsServerFrameParsing();
@@ -492,6 +523,7 @@ int main() {
   testChunkedDecoder();
   testHttpRetryPolicy();
   testFetchSessionBudget();
+  testFetchBackoffAndLogGate();
   std::printf("fetch_test: %d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

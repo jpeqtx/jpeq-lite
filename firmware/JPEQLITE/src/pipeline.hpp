@@ -118,10 +118,15 @@ class Pipeline {
       const jpeq_lite::runtime_config::RuntimeConfig& cfg) {
     cfg_ = cfg;
   }
-  bool satellite_category_enabled(int mt, int dc, int provider) const {
+  bool satellite_category_enabled(int mt, int dc, int provider,
+                                  int country = 111) const {
     if (mt == 44) {
-      // J-ALERT only; other MT44 (L-ALERT etc.) has no Python flag.
-      if (provider == 2 || provider == 3) return cfg_.enable_jalert;
+      // J-ALERT is Japan (A2=111) providers 2/3 only; a foreign
+      // MT44 with provider 2/3 is not J-ALERT and must not be
+      // gated by ENABLE_JALERT (2026-12-22 audit).  Other MT44
+      // (L-ALERT etc.) has no Python flag.
+      if (country == 111 && (provider == 2 || provider == 3))
+        return cfg_.enable_jalert;
       return true;
     }
     switch (dc) {
@@ -216,16 +221,21 @@ class Pipeline {
     return true;  // Dc2 and all other categories
   }
 
-  static int satellite_priority(int mt, int dc, int provider) {
+  static int satellite_priority(int mt, int dc, int provider,
+                                int country = 111) {
     using namespace jpeq_lite::priority;
     if (mt == 44)
-      // Provider 1 (FMMC) and 4 are L-ALERT, 2 and 3 are
-      // J-ALERT (spec_from_dcr kind assignment).  Provider 1
-      // was missing here, so real L-ALERT went out at normal
-      // priority 7 with no interrupt (2026-12-18 Ehime test
-      // telegrams, prio=7 in the send log).
-      return (provider == 1 || provider == 2 || provider == 3 ||
-              provider == 4)
+      // Japan (A2=111) provider 1 (FMMC) and 4 are L-ALERT,
+      // 2 and 3 are J-ALERT (spec_from_dcr kind assignment).
+      // Provider 1 was missing here, so real L-ALERT went out
+      // at normal priority 7 with no interrupt (2026-12-18
+      // Ehime test telegrams, prio=7 in the send log).  A
+      // foreign MT44 (A2 != 111) with provider 1-4 is another
+      // country's alert, not J/L-ALERT: normal priority, no
+      // interrupt (2026-12-22 audit).
+      return (country == 111 &&
+              (provider == 1 || provider == 2 || provider == 3 ||
+               provider == 4))
                  ? kJalert
                  : kNormalOther;
     switch (dc) {
@@ -276,6 +286,20 @@ class Pipeline {
   }
   // Id of the most recent telegram offered (per-telegram trace).
   uint32_t last_tg_id() const { return last_tg_id_; }
+  // MT44 test-judgement reason of the most recent MT44 offer
+  // ("A1=0" / "A4-test" / "A11-test" / combinations, "" when
+  // not a test or no MT44 yet); the sketch logs it so every
+  // [[TEST]] prefix is explainable (2026-12-22 audit).
+  const std::string& last_mt44_test_reason() const {
+    return last_mt44_test_reason_;
+  }
+  // True when the most recent offer queued nothing because the
+  // send queue's recent-duplicate window suppressed every
+  // chunk (i.e. the same text went out moments ago); state
+  // recorded for such an offer stands, unlike a queue drop.
+  bool last_offer_dup_suppressed() const {
+    return last_push_dup_suppressed_;
+  }
 
   OfferResult offer_satellite_frame(const dcr::Frame& frame,
                                     int64_t nowEpochSec) {
@@ -386,6 +410,13 @@ class Pipeline {
       }
       int prio = satellite_priority(43, m.dc, 0);
       int queued = 0;
+      // Marine/weather remembered levels are updated inside the
+      // renderers before queueing; snapshot them so a queue
+      // drop can roll the whole offer back (below).
+      auto marine_code_snap = marine_code_;
+      auto marine_level_snap = marine_level_;
+      auto weather_level_snap = weather_level_;
+      last_push_dup_suppressed_ = false;
       if (m.dc == 14) {
         // 案1+案2 (2026-12-17, YNGMT): areas are grouped by
         // kind, listed on one line (chunked <=200 B); thereafter
@@ -395,22 +426,35 @@ class Pipeline {
         // Dense fog went out one line per area).  Unchanged areas
         // were filtered above.
         queued += render_marine_grouped(specs, prio, nowEpochSec);
+      } else {
+        for (auto& spec : specs) {
+          // EEW cancellation quotes the previous EEW summary when the
+          // frame itself cannot carry it (same need as the Python path).
+          if (m.dc == 1 && m.it == 2 && !spec.previous &&
+              !last_eew_summary_.empty())
+            spec.previous = last_eew_summary_;
+          queued += render_and_queue(spec, prio, nowEpochSec);
+          if (m.dc == 1 && m.it != 2) remember_eew_summary(spec);
+        }
+      }
+      if (queued > 0) {
         ++state_version_;
-        return queued > 0 ? OfferResult::kQueued
-                          : OfferResult::kNothingQueued;
+        return OfferResult::kQueued;
       }
-      for (auto& spec : specs) {
-        // EEW cancellation quotes the previous EEW summary when the
-        // frame itself cannot carry it (same need as the Python path).
-        if (m.dc == 1 && m.it == 2 && !spec.previous &&
-            !last_eew_summary_.empty())
-          spec.previous = last_eew_summary_;
-        queued += render_and_queue(spec, prio, nowEpochSec);
-        if (m.dc == 1 && m.it != 2) remember_eew_summary(spec);
+      if (!last_push_dup_suppressed_) {
+        // Nothing entered the send queue (overflow/oversize):
+        // the dedup/arbiter/marine/weather state recorded above
+        // must not mark this report sent, or its repeat would
+        // be suppressed and it would never go out
+        // (2026-12-22 audit).  Roll the offer back.
+        exact_dedup_.forget(frame);
+        arbiter_.forget(dcr::subjectKey(m));
+        if (!identity.empty()) cross_arbiter_.forgetIdentity(identity);
+        marine_code_ = marine_code_snap;
+        marine_level_ = marine_level_snap;
+        weather_level_ = weather_level_snap;
       }
-      ++state_version_;
-      return queued > 0 ? OfferResult::kQueued
-                        : OfferResult::kNothingQueued;
+      return OfferResult::kNothingQueued;
     }
     if (frame.mt == 44) {
       dcr::Mt44 m;
@@ -427,35 +471,50 @@ class Pipeline {
         ++counters_.empty_mt44;
         return OfferResult::kEmpty;
       }
-      if (!satellite_category_enabled(44, 0, m.a3)) {
+      last_mt44_test_reason_ = m.test_reason;
+      if (!satellite_category_enabled(44, 0, m.a3, m.a2)) {
         ++counters_.disabled_categories;
         return OfferResult::kDisabled;
       }
-      if (!exact_dedup_.firstSighting(frame, nowEpochSec,
-                                      dcr::contentKey(m))) {
+      // Subject (alert identity) vs content (every rendered
+      // field): a severity/instruction/target/onset change is
+      // a different content under the same subject and emits;
+      // only an unchanged repeat is a duplicate
+      // (2026-12-22 audit).
+      const std::string subject = dcr::subjectKey(m);
+      const std::string content = dcr::contentKey(m);
+      if (!exact_dedup_.firstSighting(frame, nowEpochSec, subject)) {
         ++counters_.exact_duplicates;
         return OfferResult::kSuppressedExactDup;
       }
       bool is_update = (m.a1 == 2 || m.a1 == 3);
       // dc=0: satellitePrimary() is false for MT44; J-ALERT/L-ALERT
-      // primacy is expressed by priority 0 and by retiring the Yahoo
+      // primacy is expressed by priority 1 and by retiring the Yahoo
       // scraping path, not by arbiter suppression of network copies
       // (there is no network copy in Lite).
       auto decision = arbiter_.offer(dcr::Source::kSatellite, 0,
-                                     dcr::contentKey(m), dcr::contentKey(m),
+                                     subject, content,
                                      is_update, nowEpochSec);
       if (decision == dcr::Decision::kSuppressDuplicate) {
         ++counters_.arbiter_suppressed;
         return OfferResult::kSuppressedArbiter;
       }
       auto spec = spec_from_mt44(m, nowEpochSec);
-      int prio = satellite_priority(44, 0, m.a3);
+      int prio = satellite_priority(44, 0, m.a3, m.a2);
+      last_push_dup_suppressed_ = false;
       int queued = render_and_queue(
           spec, prio, nowEpochSec,
           prio == jpeq_lite::priority::kJalert);
-      ++state_version_;
-      return queued > 0 ? OfferResult::kQueued
-                        : OfferResult::kNothingQueued;
+      if (queued > 0) {
+        ++state_version_;
+        return OfferResult::kQueued;
+      }
+      if (!last_push_dup_suppressed_) {
+        // Queue drop rollback, as on the MT43 path.
+        exact_dedup_.forget(frame);
+        arbiter_.forget(subject);
+      }
+      return OfferResult::kNothingQueued;
     }
     ++counters_.unknown_categories;
     return OfferResult::kUnknownCategory;
@@ -490,6 +549,7 @@ class Pipeline {
       return OfferResult::kSuppressedArbiter;
     }
     int queued = 0;
+    last_push_dup_suppressed_ = false;
     // Source tag at end of first line (YNGMT 2026-12-14; form
     // " [JMA]" etc., no delimiter, corrected 2026-12-14 04:12),
     // guard/split so it counts in the 200-byte first chunk.
@@ -524,9 +584,17 @@ class Pipeline {
       queued += guard_split_queue({t}, tagged[i].priority,
                                   msg.is_test, nowEpochSec, opt);
     }
-    ++state_version_;
-    return queued > 0 ? OfferResult::kQueued
-                      : OfferResult::kNothingQueued;
+    if (queued > 0) {
+      ++state_version_;
+      return OfferResult::kQueued;
+    }
+    if (!last_push_dup_suppressed_) {
+      // Queue drop rollback, as on the satellite paths.
+      arbiter_.forget(msg.subject_key.empty() ? msg.content_key
+                                              : msg.subject_key);
+      if (!msg.cross.empty()) cross_arbiter_.forgetIdentity(msg.cross);
+    }
+    return OfferResult::kNothingQueued;
   }
 
   // Render+offer entry point for network EEW (latency path).
@@ -1239,6 +1307,9 @@ class Pipeline {
         if (r == jpeq_lite::PrioritySendQueue::PushResult::kQueued) {
           ++queued;
           ++counters_.queued_chunks;
+        } else if (r == jpeq_lite::PrioritySendQueue::PushResult::
+                            kSuppressedDuplicate) {
+          last_push_dup_suppressed_ = true;
         }
       }
     }
@@ -1282,6 +1353,8 @@ class Pipeline {
   std::map<std::string, int> weather_level_;
   uint32_t group_counter_ = 0;
   uint32_t tg_counter_ = 0;
+  std::string last_mt44_test_reason_;
+  bool last_push_dup_suppressed_ = false;
   uint32_t active_tg_id_ = 0;
   uint32_t last_tg_id_ = 0;
 };

@@ -43,6 +43,7 @@ int normalPriorityForText(const std::string& text) {
 PrioritySendQueue::PushResult PrioritySendQueue::push(SendItem item, double now,
                                                       double dedupWindowSec) {
   if (item.text.size() > maxTextBytes_) return PushResult::kRejectedOversize;
+  std::string pending_recent;  // dedup key, recorded once queued
   // Python skip_dedup (URL lines): neither checked nor recorded.
   if (dedupWindowSec > 0 && !item.skip_dedup) {
     recent_.erase(std::remove_if(recent_.begin(), recent_.end(),
@@ -56,10 +57,11 @@ PrioritySendQueue::PushResult PrioritySendQueue::push(SendItem item, double now,
     std::string dedup_key = item.target + "\x1f" + item.text;
     for (const auto& r : recent_)
       if (r.text == dedup_key) return PushResult::kSuppressedDuplicate;
-    recent_.push_back({dedup_key, now});
-    if (recent_.size() > kRecentCap)
-      recent_.erase(recent_.begin(),
-                    recent_.begin() + (recent_.size() - kRecentCap));
+    // Recorded below, only once the chunk is actually queued:
+    // recording here marked an overflow-dropped chunk as sent
+    // and suppressed its repeat for the whole window
+    // (2026-12-22 audit).
+    pending_recent = dedup_key;
   }
   Entry entry{item.priority, counter_++, std::move(item)};
   heap_.push_back(std::move(entry));
@@ -83,8 +85,18 @@ PrioritySendQueue::PushResult PrioritySendQueue::push(SendItem item, double now,
       heap_.erase(victim);
       std::make_heap(heap_.begin(), heap_.end(), lowerPrecedence);
       ++dropped_;
-      if (droppedNew) return PushResult::kDroppedOverflow;
+      if (droppedNew) {
+        pending_recent.clear();
+        return PushResult::kDroppedOverflow;
+      }
     }
+  }
+  if (!pending_recent.empty()) {
+    recent_.push_back({pending_recent, now});
+    pending_recent.clear();
+    if (recent_.size() > kRecentCap)
+      recent_.erase(recent_.begin(),
+                    recent_.begin() + (recent_.size() - kRecentCap));
   }
   if (heap_.size() > high_water_) high_water_ = heap_.size();
   return PushResult::kQueued;
