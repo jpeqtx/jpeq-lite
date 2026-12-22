@@ -272,6 +272,14 @@ static void test_mixed_line_rescue() {
       "spresense] alive why=periodic fage=10"));
   CHECK(jpeqlite_sat::contains_housekeeping_fragment(
       "alive2 gnss=on sat=1"));
+  CHECK(jpeqlite_sat::contains_housekeeping_fragment(
+      "alive10 rb=0 next_rb_in=-1"));
+  CHECK(jpeqlite_sat::contains_housekeeping_fragment(
+      "spresense] alive3 fix=1"));
+  CHECK(!jpeqlite_sat::contains_housekeeping_fragment(
+      "the receiver is alive and well"));
+  CHECK(!jpeqlite_sat::contains_housekeeping_fragment(
+      "xalive9 spliced"));
   CHECK(!jpeqlite_sat::contains_housekeeping_fragment(
       "satellite frame accepted n=1"));
   // Log gate: first logs, repeats suppressed with count,

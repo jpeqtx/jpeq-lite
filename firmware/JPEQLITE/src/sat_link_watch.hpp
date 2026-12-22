@@ -281,9 +281,25 @@ inline size_t extract_qzqsm_sentence(const char* line, char* out,
 // so this never swallows a $QZQSM frame.
 inline bool contains_housekeeping_fragment(const char* line) {
   if (line == nullptr) return false;
-  return std::strstr(line, "[spresense]") != nullptr ||
-         std::strstr(line, "alive why=") != nullptr ||
-         std::strstr(line, "alive2 ") != nullptr;
+  if (std::strstr(line, "[spresense]") != nullptr) return true;
+  // Heartbeat tokens: "alive why=..." plus the numbered
+  // continuation lines alive2..alive10 (alive10 added by
+  // DcReportMonitorAllUart.ino v1.8).  A fragment whose head
+  // was eaten by line mixing may start mid-token, so accept
+  // "alive" followed by a digit, or by " why=" / a space at
+  // a word boundary -- not "alive" inside other words.
+  for (const char* p = line; (p = std::strstr(p, "alive")) != nullptr;
+       ++p) {
+    const bool boundary =
+        p == line || p[-1] == ' ' || p[-1] == ']' || p[-1] == '>';
+    if (!boundary) continue;
+    const char next = p[5];
+    if (next >= '0' && next <= '9') return true;
+    if (std::strncmp(p, "alive why=", 10) == 0) return true;
+    if (next == ' ' && std::strstr(p, "fage=") != nullptr)
+      return true;
+  }
+  return false;
 }
 
 // Rate limiter for repetitive satellite log lines (rejected

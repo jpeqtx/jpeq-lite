@@ -260,7 +260,7 @@
 #define JPEQLITE_FW_MINOR 2
 #endif
 #ifndef JPEQLITE_FW_PATCH
-#define JPEQLITE_FW_PATCH 12
+#define JPEQLITE_FW_PATCH 13
 #endif
 #define JPEQLITE_STR2(x) #x
 #define JPEQLITE_STR(x) JPEQLITE_STR2(x)
@@ -8660,6 +8660,35 @@ static void log_export_housekeep() {
                  ok ? "trimmed"
                     : "TRIM FAILED (chunk will re-export)",
                  (unsigned long)bytes);
+  }
+  // Timely export: park both generations every interval so
+  // the PC record lags by at most one interval, instead of
+  // waiting for a 64 KiB rotation (2026-12-22; a quiet period
+  // was indistinguishable from a stopped transfer).  Skipped
+  // while an export is pending/queued or WiFi is down.
+  {
+    static uint64_t last_park_ms = 0;
+    static bool park_armed = false;
+    namespace ls = jpeq_lite::log_store;
+    if (!park_armed) {
+      // First housekeep after boot: park promptly so a
+      // pre-reboot current generation reaches the PC too.
+      park_armed = true;
+      last_park_ms = millis() - ls::kLogExportIntervalMs;
+    }
+    if (g_fs_ready && WiFi.status() == WL_CONNECTED &&
+        ls::shouldParkForExport(
+            millis() - last_park_ms, ls::fileSize(ls::kLogPath),
+            ls::fileSize(ls::kLogPrevPath),
+            ls::fileSize(ls::kLogMailPendingPath) +
+                ls::fileSize(ls::kLogExportPendingPath),
+            g_log_export_queued)) {
+      last_park_ms = millis();
+      std::size_t parked = ls::parkGenerationsForExport();
+      persist_logf(LogLvl::kInfo,
+                   "[log] periodic park bytes=%lu",
+                   (unsigned long)parked);
+    }
   }
   if (g_fs_ready && !g_log_export_queued && g_mail_queue &&
       WiFi.status() == WL_CONNECTED &&

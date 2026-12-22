@@ -198,6 +198,27 @@ inline bool shouldRotate(std::size_t current_size,
   return current_size > 0 && current_size + incoming > cap;
 }
 
+// Timely export (2026-12-22): export used to happen only when
+// a 64 KiB generation rotated out, so the current log was
+// invisible on the PC for an unbounded time (a quiet period
+// looked exactly like a stopped transfer).  Every interval,
+// housekeep parks both generations for export instead, so
+// the PC record lags by at most one interval.  Parking is
+// skipped while an earlier export is still pending or queued
+// (the PC is unreachable then; the on-device generations are
+// the safer copy) and when there is nothing to send.
+inline constexpr uint64_t kLogExportIntervalMs =
+    15ull * 60 * 1000;
+inline bool shouldParkForExport(uint64_t elapsed_ms,
+                                std::size_t current_size,
+                                std::size_t prev_size,
+                                std::size_t pending_bytes,
+                                bool export_queued) {
+  if (elapsed_ms < kLogExportIntervalMs) return false;
+  if (export_queued || pending_bytes > 0) return false;
+  return current_size + prev_size > 0;
+}
+
 // Last `max_lines` lines of a text blob (for `log tail` over the
 // two generations concatenated oldest-first).  A final line
 // without '\n' (torn write) is included as-is.
@@ -543,6 +564,47 @@ inline bool trimExportPending(std::size_t bytes) {
     return false;
   }
   return true;
+}
+
+// Park both generations (oldest first) into mail_pending.log
+// for the timely export above, then remove them so the next
+// lines start a fresh current generation.  A generation is
+// removed only after its bytes are copied whole; on any
+// failure it stays in place and the parked prefix is left
+// pending (the receiver deduplicates by content, so a later
+// re-park of the same lines does not double-store them).
+// Returns bytes parked, 0 when nothing was parked.
+// Housekeep only, like every flash write here.
+inline std::size_t parkGenerationsForExport() {
+  std::size_t parked = 0;
+  for (const char* path : {kLogPrevPath, kLogPath}) {
+    std::size_t size = fileSize(path);
+    if (size == 0) {
+      LittleFS.remove(path);
+      continue;
+    }
+    File src = LittleFS.open(path, "r");
+    File dst = LittleFS.open(kLogMailPendingPath, "a");
+    if (!src || !dst) {
+      if (src) src.close();
+      if (dst) dst.close();
+      return parked;
+    }
+    std::size_t copied = 0;
+    uint8_t buf[512];
+    while (src.available()) {
+      std::size_t n = src.read(buf, sizeof(buf));
+      if (n == 0) break;
+      if (dst.write(buf, n) != n) break;
+      copied += n;
+    }
+    src.close();
+    dst.close();
+    if (copied != size) return parked;  // keep the source
+    LittleFS.remove(path);
+    parked += copied;
+  }
+  return parked;
 }
 
 inline bool clearLogs() {

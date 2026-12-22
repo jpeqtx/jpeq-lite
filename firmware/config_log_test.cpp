@@ -484,6 +484,20 @@ int main() {
   CHECK(ls::shouldRotate(65536, 1, 65536));
   CHECK(!ls::shouldRotate(0, 70000, 65536));  // empty: always write
 
+  // ---- timely export parking decision ----
+  CHECK(!ls::shouldParkForExport(ls::kLogExportIntervalMs - 1,
+                                 100, 0, 0, false));
+  CHECK(ls::shouldParkForExport(ls::kLogExportIntervalMs,
+                                100, 0, 0, false));
+  CHECK(ls::shouldParkForExport(ls::kLogExportIntervalMs,
+                                0, 100, 0, false));
+  CHECK(!ls::shouldParkForExport(ls::kLogExportIntervalMs,
+                                 0, 0, 0, false));
+  CHECK(!ls::shouldParkForExport(ls::kLogExportIntervalMs,
+                                 100, 0, 1, false));
+  CHECK(!ls::shouldParkForExport(ls::kLogExportIntervalMs,
+                                 100, 0, 0, true));
+
   // ---- tail extraction across generations ----
   {
     std::string text = "old1\nold2\nnew1\nnew2\nnew3\n";
