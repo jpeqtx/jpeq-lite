@@ -38,6 +38,7 @@
 #include <utility>
 #include <map>
 #include <vector>
+#include <algorithm>
 
 #if __has_include("dcr_link.hpp")
 #include "dcr_link.hpp"         // host build (-I spresense-link/include)
@@ -80,6 +81,7 @@ enum class OfferResult {
   kNothingQueued,       // rendered/queued produced no chunk (oversize etc.)
   kDisabled,            // category disabled in runtime config
   kBelowThreshold,      // intensity below the send threshold
+  kBuffered,            // marine: held for 120 s kind aggregation
 };
 
 struct PipelineCounters {
@@ -397,9 +399,18 @@ class Pipeline {
           if (!spec.region || !spec.warning) { kept.push_back(spec); continue; }
           auto it = marine_code_.find(*spec.region);
           int code = static_cast<int>(*spec.warning);
-          if (it != marine_code_.end() && it->second == code)
-            continue;
-          if (code == 0 && it == marine_code_.end()) continue;
+          // A region already in the 120 s aggregation buffer
+          // counts at its buffered (latest) code, so a repeat
+          // of the buffered content is DUP and a change
+          // replaces the buffered entry (2026-12-24).
+          auto pend = marine_pending_code_.find(*spec.region);
+          if (pend != marine_pending_code_.end()) {
+            if (pend->second == code) continue;
+          } else {
+            if (it != marine_code_.end() && it->second == code)
+              continue;
+            if (code == 0 && it == marine_code_.end()) continue;
+          }
           kept.push_back(spec);
         }
         specs = std::move(kept);
@@ -418,14 +429,32 @@ class Pipeline {
       auto weather_level_snap = weather_level_;
       last_push_dup_suppressed_ = false;
       if (m.dc == 14) {
-        // 案1+案2 (2026-12-17, YNGMT): areas are grouped by
-        // kind, listed on one line (chunked <=200 B); thereafter
-        // only changed areas (U/G, D/G, lifted) are sent, and
-        // changed areas of the same kind in one frame are grouped
-        // too (2026-12-17 20:40 log: known regions changing to
-        // Dense fog went out one line per area).  Unchanged areas
-        // were filtered above.
-        queued += render_marine_grouped(specs, prio, nowEpochSec);
+        // Marine only (2026-12-24, YNGMT): one announcement
+        // arrives as several frames ~20 s apart, and grouping
+        // per frame split the same kind (Icing, Dense fog)
+        // across lines.  Hold the announcement for a fixed
+        // 120 s from its first changed frame, aggregate areas
+        // by kind across frames, then send once.  No other
+        // category is delayed.  marine_code_/marine_level_
+        // are applied only at flush, so a reboot inside the
+        // window loses the buffer but not the warning: the
+        // repeated broadcast is offered again because the
+        // persisted state never marked it sent.
+        int buffered = buffer_marine(specs, prio, nowEpochSec);
+        if (buffered > 0) {
+          // Not sent yet: do not let exact/arbiter state mark
+          // this frame sent.  If the device reboots inside
+          // the window, the repeated broadcast must be
+          // offered again (marine_code_ was not applied
+          // either); while running, the pending-code check
+          // above suppresses unchanged repeats.
+          exact_dedup_.forget(frame);
+          arbiter_.forget(dcr::subjectKey(m));
+          if (!identity.empty())
+            cross_arbiter_.forgetIdentity(identity);
+          return OfferResult::kBuffered;
+        }
+        return OfferResult::kNothingQueued;
       } else {
         for (auto& spec : specs) {
           // EEW cancellation quotes the previous EEW summary when the
@@ -976,61 +1005,90 @@ class Pipeline {
     return f;
   }
 
-  // Marine grouping (案1+案2, 2026-12-17): every area in the
-  // frame is grouped by rendered kind prefix ("[MW] <Lv.3>
-  // Storm", "[MW] Dense fog", "[MW] <U/G Lv.4> Typhoon",
-  // "[MW] <LIFTED>"), areas joined with " | " after ": "
-  // (kind separated by ": ", JPEQ FELT AREA form) and split
-  // across lines so each line stays <=200 bytes.  Changed
-  // areas group exactly like first reports: grouping only
-  // first reports sent known regions changing kind one line
-  // per area (2026-12-17 20:40 Dense fog log).  Every marine
-  // line uses the same "[MW] <kind>: <area>" form, lone or
-  // grouped, first report or change (2026-12-18, YNGMT:
-  // eliminate all marine notation variation).
-  // Title line is sent once, first.  State (marine_code_/
-  // marine_level_) is updated for grouped areas exactly as
-  // for individual ones, so persistence/dedup behaviour is
-  // unchanged; a non-wind kind clears the remembered wind
-  // level, matching what restore_state() rebuilds from the
-  // persisted code alone.
-  int render_marine_grouped(std::vector<jpeq_lite::Spec>& specs,
-                            int priority, int64_t nowEpochSec) {
-    struct Group {
-      std::string prefix;  // "[MW] <Lv.3> Storm"
-      std::vector<std::string> areas;
-      bool any_first = false;
-    };
-    std::vector<Group> groups;
-    std::vector<jpeq_lite::Spec> individual;
+  // Marine aggregation (2026-12-24, YNGMT): hold one Dc14
+  // announcement for a fixed 120 s from its first changed
+  // frame and group areas by rendered kind prefix across all
+  // frames of that announcement ("[MW] <Lv.3> Storm",
+  // "[MW] Dense fog", "[MW] <U/G Lv.4> Typhoon",
+  // "[MW] <LIFTED>"), areas joined with " | " after ": ",
+  // split so each line stays <=200 bytes, title once first.
+  // The window is fixed, not extended by later frames: the
+  // announcement batch is ~20 s x a few frames, and a fixed
+  // deadline bounds the delay at 120 s.  A frame with a
+  // different announcement title flushes the held batch
+  // first, so a newer announcement never merges into or
+  // hides behind the older one.  A region changing again
+  // inside the window replaces its buffered entry (latest
+  // content wins); an unchanged repeat is filtered before
+  // buffering by the pending-code check in the Dc14 branch.
+  // State (marine_code_/marine_level_) is applied only when
+  // the batch actually queues, so a reboot inside the window
+  // re-offers the warning from the repeated broadcast
+  // instead of suppressing it as already sent.  The buffer
+  // holds a few short strings (areas of one announcement);
+  // allocations >=64 B are PSRAM-backed on device, as with
+  // the send queue, so internal heap is not regressed.
+  struct MarinePendingGroup {
+    std::string prefix;
+    std::vector<std::pair<int64_t, std::string>> areas;  // region, area
+  };
+  struct MarinePending {
+    bool active = false;
+    std::string title;
+    bool is_test = false;
+    int priority = 5;
+    int64_t deadline_sec = 0;
+    std::vector<MarinePendingGroup> groups;
+    std::vector<std::string> individual_lines;
+  };
+  MarinePending marine_pending_;
+  std::map<int64_t, int> marine_pending_code_;
+
+  int buffer_marine(std::vector<jpeq_lite::Spec>& specs,
+                    int priority, int64_t nowEpochSec) {
+    // Title of this frame decides the batch identity.
     std::string title;
     bool is_test = false;
     for (auto& spec : specs) {
-      if (!spec.region || !spec.warning) {
-        individual.push_back(spec);
-        continue;
-      }
       auto lines = renderer_.render(spec);
-      if (lines.size() < 2) {
-        individual.push_back(spec);
-        continue;
-      }
-      if (title.empty()) {
+      if (lines.size() >= 2) {
         title = lines[0] + " [DCR]";
         is_test = jpeq_lite::Renderer::is_test(spec);
+        break;
+      }
+    }
+    if (marine_pending_.active &&
+        (title != marine_pending_.title ||
+         nowEpochSec >= marine_pending_.deadline_sec)) {
+      // Different announcement, or the held batch is already
+      // due: send the held batch before starting a new one.
+      flush_marine(nowEpochSec, true);
+    }
+    if (!marine_pending_.active) {
+      marine_pending_ = MarinePending{};
+      marine_pending_.active = true;
+      marine_pending_.title = title;
+      marine_pending_.is_test = is_test;
+      marine_pending_.priority = priority;
+      marine_pending_.deadline_sec = nowEpochSec + 120;
+    }
+    int buffered = 0;
+    for (auto& spec : specs) {
+      auto lines = renderer_.render(spec);
+      if (!spec.region || !spec.warning || lines.size() < 2) {
+        for (auto& l : lines)
+          marine_pending_.individual_lines.push_back(l);
+        ++buffered;
+        continue;
       }
       std::string content = lines[1];
       if (satellite_unknown_line(content))
         last_unknown_lines_.push_back(content);
       int code = static_cast<int>(*spec.warning);
       int level = (code >= 20 && code <= 23) ? code - 19 : 0;
-      auto prev_code = marine_code_.find(*spec.region);
-      bool first = code != 0 &&
-                   (prev_code == marine_code_.end() ||
-                    prev_code->second == 0);
-      // U/G, D/G tag from the remembered wind level, as in
-      // render_and_queue; grouping is by the tagged prefix, so
-      // upgrades and plain reports never merge into one line.
+      // U/G, D/G tag from the remembered (pre-batch) wind
+      // level; grouping is by the tagged prefix, so upgrades
+      // and plain reports never merge into one line.
       if (level > 0) {
         auto prev_level = marine_level_.find(*spec.region);
         if (prev_level != marine_level_.end() &&
@@ -1050,69 +1108,114 @@ class Pipeline {
       std::string area = sep == std::string::npos
                              ? std::string()
                              : content.substr(sep + 2);
-      // ": " is 2 chars; sep+3 ate the area initial (ff bug).
-      Group* g = nullptr;
-      for (auto& cand : groups)
+      // Latest content per region wins inside the window:
+      // drop any earlier buffered entry for this region.
+      for (auto& g : marine_pending_.groups) {
+        auto& a = g.areas;
+        a.erase(std::remove_if(a.begin(), a.end(),
+                               [&](const auto& e) {
+                                 return e.first == *spec.region;
+                               }),
+                a.end());
+      }
+      MarinePendingGroup* g = nullptr;
+      for (auto& cand : marine_pending_.groups)
         if (cand.prefix == prefix) { g = &cand; break; }
       if (!g) {
-        groups.push_back({prefix, {}, false});
-        g = &groups.back();
+        marine_pending_.groups.push_back({prefix, {}});
+        g = &marine_pending_.groups.back();
       }
-      if (!area.empty()) g->areas.push_back(area);
-      g->any_first = g->any_first || first;
-      if (code == 0) {
-        marine_level_.erase(*spec.region);
-        marine_code_.erase(*spec.region);
-      } else {
-        marine_code_[*spec.region] = code;
-        if (level > 0)
-          marine_level_[*spec.region] = level;
-        else
-          marine_level_.erase(*spec.region);
-      }
+      bool dup_area = false;
+      for (const auto& e : g->areas)
+        if (e.second == area) dup_area = true;
+      if (!area.empty() && !dup_area)
+        g->areas.push_back({*spec.region, area});
+      marine_pending_code_[*spec.region] = code;
+      ++buffered;
     }
-    int queued = 0;
-    if (!groups.empty()) {
-      std::vector<std::string> lines;
-      // One Dc14 announcement arrives as several frames ~20 s
-      // apart, each rendering the same title (2026-12-18 23:35:
-      // six frames, six identical titles).  Send the title
-      // once per announcement batch: same title text within
-      // 15 min is the same batch; the [MW] lines are
-      // self-describing.  A new announcement time (next batch)
-      // or a later change sends its title again.
-      bool repeat_title =
-          title == last_marine_title_ &&
-          nowEpochSec >= last_marine_title_sec_ &&
-          nowEpochSec - last_marine_title_sec_ <= 900;
-      if (!repeat_title) {
-        lines.push_back(title);
-        last_marine_title_ = title;
-        last_marine_title_sec_ = nowEpochSec;
-      }
-      for (const auto& g : groups) {
-        std::string line = g.prefix + ": ";
-        bool first_area = true;
-        for (const auto& area : g.areas) {
-          std::string add = first_area ? area : " | " + area;
-          if (!first_area && line.size() + add.size() > 200) {
-            lines.push_back(line);
-            line = g.prefix + ": " + area;
-          } else {
-            line += add;
-          }
-          first_area = false;
-        }
-        lines.push_back(line);
-      }
-      queued += guard_split_queue(lines, priority, is_test,
-                                  nowEpochSec);
-    }
-    for (auto& spec : individual)
-      queued += render_and_queue(spec, priority, nowEpochSec);
-    return queued;
+    return buffered;
   }
 
+  // Send the held marine batch when due (or forced).  Called
+  // once a second from the router task; marine priority is
+  // unchanged, so EEW/J-ALERT still overtake it in the queue
+  // and are never delayed by the aggregation wait.
+  // Returns queued chunk count (0 = nothing due / kept for
+  // retry after a queue drop, state not yet applied).
+ public:
+  int flush_marine(int64_t nowEpochSec, bool force = false) {
+    if (!marine_pending_.active) return 0;
+    if (!force && nowEpochSec < marine_pending_.deadline_sec)
+      return 0;
+    last_lines_.clear();
+    std::vector<std::string> lines;
+    // Same title within 15 min is the same announcement
+    // batch (late frames after a flush); send the title once.
+    bool repeat_title =
+        marine_pending_.title == last_marine_title_ &&
+        nowEpochSec >= last_marine_title_sec_ &&
+        nowEpochSec - last_marine_title_sec_ <= 900;
+    if (!repeat_title && !marine_pending_.title.empty())
+      lines.push_back(marine_pending_.title);
+    for (const auto& g : marine_pending_.groups) {
+      if (g.areas.empty()) continue;
+      std::string line = g.prefix + ": ";
+      bool first_area = true;
+      for (const auto& e : g.areas) {
+        std::string add = first_area ? e.second : " | " + e.second;
+        if (!first_area && line.size() + add.size() > 200) {
+          lines.push_back(line);
+          line = g.prefix + ": " + e.second;
+        } else {
+          line += add;
+        }
+        first_area = false;
+      }
+      lines.push_back(line);
+    }
+    for (const auto& l : marine_pending_.individual_lines)
+      lines.push_back(l);
+    if (lines.empty()) {
+      marine_pending_ = MarinePending{};
+      marine_pending_code_.clear();
+      return 0;
+    }
+    TgScope tg(*this);
+    last_push_dup_suppressed_ = false;
+    int queued = guard_split_queue(lines, marine_pending_.priority,
+                                   marine_pending_.is_test,
+                                   nowEpochSec);
+    if (queued == 0 && !last_push_dup_suppressed_) {
+      // Queue drop: keep the batch and retry on a later tick
+      // (deadline pushed out so the 1 s tick does not spin);
+      // state stays unapplied, so nothing is marked sent.
+      marine_pending_.deadline_sec = nowEpochSec + 30;
+      return 0;
+    }
+    if (!repeat_title && !marine_pending_.title.empty()) {
+      last_marine_title_ = marine_pending_.title;
+      last_marine_title_sec_ = nowEpochSec;
+    }
+    for (const auto& [region, code] : marine_pending_code_) {
+      if (code == 0) {
+        marine_level_.erase(region);
+        marine_code_.erase(region);
+      } else {
+        marine_code_[region] = code;
+        if (code >= 20 && code <= 23)
+          marine_level_[region] = code - 19;
+        else
+          marine_level_.erase(region);
+      }
+    }
+    marine_pending_ = MarinePending{};
+    marine_pending_code_.clear();
+    ++state_version_;
+    return queued;
+  }
+  bool marine_pending() const { return marine_pending_.active; }
+
+ private:
   int render_and_queue(const jpeq_lite::Spec& spec, int priority,
                        int64_t nowEpochSec,
                        bool interrupt = false) {

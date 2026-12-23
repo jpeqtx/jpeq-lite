@@ -229,11 +229,13 @@ int main(int argc, char** argv) {
     // Default: Lv.1 wind (20) and dense fog (11) both sent.
     CHECK(mpipe.offer_satellite_frame(marine(20, 100, 1, 301),
                                       kEpoch) ==
-          OfferResult::kQueued);
+          OfferResult::kBuffered);
+    mpipe.flush_marine(kEpoch, true);
     while (mpipe.pop()) {}
     CHECK(mpipe.offer_satellite_frame(marine(11, 101, 2, 302),
                                       kEpoch) ==
-          OfferResult::kQueued);
+          OfferResult::kBuffered);
+    mpipe.flush_marine(kEpoch, true);
     while (mpipe.pop()) {}
     // Raised threshold Lv.2: Lv.1 suppressed, Lv.2 sent,
     // downgrade Lv.2->Lv.1 notified once, marine off suppresses.
@@ -245,11 +247,13 @@ int main(int argc, char** argv) {
           OfferResult::kBelowThreshold);
     CHECK(mpipe.offer_satellite_frame(marine(21, 102, 4, 304),
                                       kEpoch) ==
-          OfferResult::kQueued);
+          OfferResult::kBuffered);
+    mpipe.flush_marine(kEpoch, true);
     while (mpipe.pop()) {}
     CHECK(mpipe.offer_satellite_frame(marine(20, 102, 5, 305),
                                       kEpoch) ==
-          OfferResult::kQueued);
+          OfferResult::kBuffered);
+    mpipe.flush_marine(kEpoch, true);
     while (mpipe.pop()) {}
     cfg.enable_marine = false;
     mpipe.set_runtime_config(cfg);
@@ -269,11 +273,13 @@ int main(int argc, char** argv) {
       Pipeline before(&dcr_dict);
       CHECK(before.offer_satellite_frame(marine(21, 200, 10, 401),
                                          kEpoch) ==
-            OfferResult::kQueued);
+            OfferResult::kBuffered);
+      before.flush_marine(kEpoch, true);
       while (before.pop()) {}
       CHECK(before.offer_satellite_frame(marine(11, 201, 11, 402),
                                          kEpoch) ==
-            OfferResult::kQueued);
+            OfferResult::kBuffered);
+      before.flush_marine(kEpoch, true);
       while (before.pop()) {}
       std::string state = before.serialize_state();
       Pipeline after(&dcr_dict);
@@ -290,19 +296,21 @@ int main(int argc, char** argv) {
       // repeat lift does not.
       CHECK(after.offer_satellite_frame(marine(22, 200, 14, 405),
                                         kEpoch + 660) ==
-            OfferResult::kQueued);
+            OfferResult::kBuffered);
+      after.flush_marine(kEpoch + 900, true);
       while (after.pop()) {}
       CHECK(after.offer_satellite_frame(marine(0, 200, 15, 406),
                                         kEpoch + 720) ==
-            OfferResult::kQueued);
+            OfferResult::kBuffered);
+      after.flush_marine(kEpoch + 900, true);
       while (after.pop()) {}
       CHECK(after.offer_satellite_frame(marine(0, 200, 16, 407),
                                         kEpoch + 780) ==
             OfferResult::kSuppressedArbiter);
     }
-    // Marine grouping 案1+案2 (2026-12-17): areas in one frame
-    // group by kind (areas on one line, title once); a later
-    // frame sends only changed areas, grouped by kind too.
+    // Marine aggregation (2026-12-24, YNGMT): Dc14 frames of
+    // one announcement are held a fixed 120 s and grouped by
+    // kind across frames; nothing queues before the deadline.
     {
       Pipeline gpipe(&dcr_dict);
       auto marine_multi = [&](int minute, uint32_t seq,
@@ -317,22 +325,34 @@ int main(int argc, char** argv) {
                              fr));
         return fr;
       };
-      // 3 storm + 2 gale + 1 fog first reports: title + 3 lines.
+      // Frame 1: 3 storm + 1 icing. Frame 2 (+20 s): 2 more
+      // icing + 1 fog + a repeat of a buffered storm area.
+      // Same kinds across frames must merge into one line.
       CHECK(gpipe.offer_satellite_frame(
                 marine_multi(20, 501,
                              {{22, 300}, {22, 301}, {22, 302},
-                              {21, 303}, {21, 304}, {11, 305}}),
-                kEpoch) == OfferResult::kQueued);
-      CHECK(gpipe.last_lines().size() == 4);
+                              {10, 303}}),
+                kEpoch) == OfferResult::kBuffered);
+      CHECK(gpipe.queue_size() == 0);
+      CHECK(gpipe.flush_marine(kEpoch + 119) == 0);
+      CHECK(gpipe.queue_size() == 0);
+      CHECK(gpipe.offer_satellite_frame(
+                marine_multi(20, 502,
+                             {{10, 304}, {10, 305}, {11, 306},
+                              {22, 300}}),
+                kEpoch + 20) == OfferResult::kBuffered);
+      // Deadline is fixed from the first frame, not extended.
+      CHECK(gpipe.flush_marine(kEpoch + 120) > 0);
+      CHECK(gpipe.last_lines().size() == 4);  // title+storm+icing+fog
       CHECK(gpipe.last_lines()[0].rfind("[[MARINE WARNING]]", 0) ==
             0);
-      CHECK(gpipe.last_lines()[1].rfind("[MW] <Lv.3> Storm: ",
-                                        0) == 0);
-      // Kind separated by ": " (no space before colon), areas
-      // joined " | " with half-width spaces (2026-12-17 final):
-      // 3 areas = 2 " | " separators.
+      CHECK(gpipe.last_lines()[1].rfind("[MW] <Lv.3> Storm: ", 0) ==
+            0);
+      CHECK(gpipe.last_lines()[2].rfind("[MW] Icing: ", 0) == 0);
+      CHECK(gpipe.last_lines()[3].rfind("[MW] Dense fog: ", 0) == 0);
       {
-        const std::string& gl = gpipe.last_lines()[1];
+        // Icing merged across frames: 3 areas, 2 separators.
+        const std::string& gl = gpipe.last_lines()[2];
         size_t seps = 0, pos = 0;
         while ((pos = gl.find(" | ", pos)) != std::string::npos) {
           ++seps;
@@ -340,15 +360,8 @@ int main(int argc, char** argv) {
         }
         CHECK(seps == 2);
       }
-      CHECK(gpipe.last_lines()[2].rfind("[MW] <Lv.2> Gale: ",
-                                        0) == 0);
-      CHECK(gpipe.last_lines()[3].rfind("[MW] Dense fog: ", 0) ==
-            0);
-      // Regression 2026-12-18: area initial must not be eaten
-      // ("ff Southern Primorsky", "aters...", "oya...", "anto...").
-      // Every area segment, first after ": " and each after
-      // " | ", starts with an uppercase letter.
       for (const auto& l : gpipe.last_lines()) {
+        CHECK(l.size() <= 200);
         if (l.rfind("[MW] ", 0) != 0) continue;
         size_t colon = l.find(": ");
         CHECK(colon != std::string::npos);
@@ -360,19 +373,16 @@ int main(int argc, char** argv) {
           seg = pipe + 3;
         }
       }
-      for (const auto& l : gpipe.last_lines())
-        CHECK(l.size() <= 200);
       while (gpipe.pop()) {}
-      // Unchanged repeat: suppressed (grouped state persisted in
-      // marine_code_ exactly like individual sends).
+      // Unchanged repeat after flush: suppressed.
       CHECK(gpipe.offer_satellite_frame(
-                marine_multi(21, 502, {{22, 300}, {21, 303}}),
-                kEpoch + 60) == OfferResult::kSuppressedArbiter);
-      // Upgrade one area + first report another: changed area is
-      // individual <U/G>, new area grouped, no unchanged areas.
+                marine_multi(21, 503, {{22, 300}, {10, 303}}),
+                kEpoch + 180) == OfferResult::kSuppressedArbiter);
+      // Upgrade one area + first report another, same batch.
       CHECK(gpipe.offer_satellite_frame(
-                marine_multi(22, 503, {{23, 300}, {22, 306}}),
-                kEpoch + 120) == OfferResult::kQueued);
+                marine_multi(22, 504, {{23, 300}, {22, 307}}),
+                kEpoch + 240) == OfferResult::kBuffered);
+      CHECK(gpipe.flush_marine(kEpoch + 360) > 0);
       bool saw_ug = false, saw_grouped_new = false;
       for (const auto& l : gpipe.last_lines()) {
         if (l.rfind("[MW] <U/G Lv.4> Typhoon: ", 0) == 0)
@@ -382,81 +392,69 @@ int main(int argc, char** argv) {
       }
       CHECK(saw_ug && saw_grouped_new);
       while (gpipe.pop()) {}
-      // Lift of a grouped area sends individually.
+      // A different announcement title flushes the held batch
+      // immediately instead of merging into it.
       CHECK(gpipe.offer_satellite_frame(
-                marine_multi(23, 504, {{0, 301}}), kEpoch + 180) ==
-            OfferResult::kQueued);
+                marine_multi(23, 505, {{0, 301}}), kEpoch + 420) ==
+            OfferResult::kBuffered);
+      CHECK(gpipe.offer_satellite_frame(
+                marine_multi(24, 506, {{11, 308}}), kEpoch + 440) ==
+            OfferResult::kBuffered);
+      // The minute-23 lift batch went out on the title change.
       bool saw_lift = false;
       for (const auto& l : gpipe.last_lines())
         if (l.rfind("[MW] <LIFTED>: ", 0) == 0) saw_lift = true;
-      CHECK(saw_lift);  // lone change: same ": " form, no " | "
+      CHECK(saw_lift);
       while (gpipe.pop()) {}
-      // Regression (2026-12-17 20:40 log): known regions
-      // changing kind in one frame group by kind too, not one
-      // "[MW] Dense fog | area" line per area.  Three areas
-      // change to Dense fog and two lift: title + 2 lines.
-      CHECK(gpipe.offer_satellite_frame(
-                marine_multi(24, 505,
-                             {{11, 300}, {11, 302}, {11, 303},
-                              {0, 304}, {0, 305}}),
-                kEpoch + 240) == OfferResult::kQueued);
-      CHECK(gpipe.last_lines().size() == 3);
-      CHECK(gpipe.last_lines()[0].rfind("[[MARINE WARNING]]",
-                                        0) == 0);
-      CHECK(gpipe.last_lines()[1].rfind("[MW] Dense fog: ",
-                                        0) == 0);
-      {
-        const std::string& gl = gpipe.last_lines()[1];
-        size_t seps = 0, pos = 0;
-        while ((pos = gl.find(" | ", pos)) != std::string::npos) {
-          ++seps;
-          pos += 3;
-        }
-        CHECK(seps == 2);
-      }
-      CHECK(gpipe.last_lines()[2].rfind("[MW] <LIFTED>: ", 0) ==
+      CHECK(gpipe.flush_marine(kEpoch + 560) > 0);
+      CHECK(gpipe.last_lines()[0].rfind("[[MARINE WARNING]]", 0) ==
             0);
-      for (const auto& l : gpipe.last_lines())
-        CHECK(l.size() <= 200);
+      CHECK(gpipe.last_lines()[1].rfind("[MW] Dense fog: ", 0) == 0);
       while (gpipe.pop()) {}
-      // Grouped change state persists: unchanged repeat DUP,
-      // and a later multi-area upgrade groups under <U/G>.
+      // Region changing again inside the window: latest wins,
+      // the earlier buffered entry is replaced, not duplicated.
       CHECK(gpipe.offer_satellite_frame(
-                marine_multi(25, 506, {{11, 300}, {11, 302}}),
-                kEpoch + 300) == OfferResult::kSuppressedArbiter);
+                marine_multi(25, 507, {{11, 309}, {11, 310}}),
+                kEpoch + 620) == OfferResult::kBuffered);
       CHECK(gpipe.offer_satellite_frame(
-                marine_multi(26, 507, {{22, 300}, {22, 302}}),
-                kEpoch + 360) == OfferResult::kQueued);
-      CHECK(gpipe.last_lines().size() == 2);
-      CHECK(gpipe.last_lines()[1].rfind("[MW] <Lv.3> Storm: ",
-                                        0) == 0);
+                marine_multi(25, 508, {{22, 309}}), kEpoch + 640) ==
+            OfferResult::kBuffered);
+      CHECK(gpipe.flush_marine(kEpoch + 740) > 0);
+      int fog_areas = 0, storm_lines = 0;
+      for (const auto& l : gpipe.last_lines()) {
+        if (l.rfind("[MW] Dense fog: ", 0) == 0) {
+          fog_areas = 1;
+          size_t pos = 0;
+          while ((pos = l.find(" | ", pos)) != std::string::npos) {
+            ++fog_areas;
+            pos += 3;
+          }
+        }
+        if (l.rfind("[MW] <Lv.3> Storm: ", 0) == 0) ++storm_lines;
+      }
+      CHECK(fog_areas == 1 && storm_lines == 1);
       while (gpipe.pop()) {}
+      // Many areas of one kind split at <=200 B with the same
+      // prefix repeated on continuation lines.
+      {
+        std::vector<std::pair<int, int>> many;
+        for (int i = 0; i < 10; ++i) many.push_back({10, 400 + i});
+        CHECK(gpipe.offer_satellite_frame(
+                  marine_multi(26, 509, many), kEpoch + 800) ==
+              OfferResult::kBuffered);
+        CHECK(gpipe.flush_marine(kEpoch + 920) > 0);
+        int icing_lines = 0;
+        for (const auto& l : gpipe.last_lines()) {
+          CHECK(l.size() <= 200);
+          if (l.rfind("[MW] Icing: ", 0) == 0) ++icing_lines;
+        }
+        CHECK(icing_lines >= 2);
+        while (gpipe.pop()) {}
+      }
+      // State applied at flush persists: unchanged repeat DUP.
       CHECK(gpipe.offer_satellite_frame(
-                marine_multi(27, 508, {{23, 300}, {23, 302}}),
-                kEpoch + 420) == OfferResult::kQueued);
-      CHECK(gpipe.last_lines().size() == 2);
-      CHECK(gpipe.last_lines()[1].rfind(
-                "[MW] <U/G Lv.4> Typhoon: ", 0) == 0);
-      while (gpipe.pop()) {}
-      // Same announcement batch (2026-12-18 23:35, six frames
-      // ~20 s apart, six identical titles): a further frame
-      // with the same announcement minute sends its [MW] line
-      // without repeating the title.
-      CHECK(gpipe.offer_satellite_frame(
-                marine_multi(27, 509, {{22, 307}}), kEpoch + 440) ==
-            OfferResult::kQueued);
-      CHECK(gpipe.last_lines().size() == 1);
-      CHECK(gpipe.last_lines()[0].rfind("[MW] <Lv.3> Storm: ",
-                                        0) == 0);
-      while (gpipe.pop()) {}
-      // Next announcement minute: title sends again.
-      CHECK(gpipe.offer_satellite_frame(
-                marine_multi(28, 510, {{22, 308}}), kEpoch + 460) ==
-            OfferResult::kQueued);
-      CHECK(gpipe.last_lines().size() == 2);
-      CHECK(gpipe.last_lines()[0].rfind("[[MARINE WARNING]]",
-                                        0) == 0);
-      while (gpipe.pop()) {}
+                marine_multi(27, 510, {{10, 400}}), kEpoch + 980) ==
+            OfferResult::kSuppressedArbiter);
     }
     // Priority ranks (2026-12-17, YNGMT): EEW (2, interrupt)
     // first, then tsunami (3), EQ (4), marine (5).

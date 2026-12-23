@@ -141,16 +141,20 @@ inline WebhookUrl parse_webhook_url(const std::string& url) {
   return u;
 }
 
-// HTTP/1.1 request head.  Connection: close keeps the client trivial
-// (one POST per connection, as a fresh requests.post effectively is
-// for this rate); Discord answers 204 with no body.
+// HTTP/1.1 request head.  Connection: keep-alive lets one job's
+// chunks share a single TLS handshake (2026-12-23 heap work:
+// a fresh handshake per chunk, each also closing the held fetch
+// sessions, churned the internal heap); the caller drains the
+// response framing before reusing and closes at job end, so no
+// Discord TLS context is held idle between jobs.  Discord
+// answers 204 with no body.
 inline std::string discord_http_head(const WebhookUrl& u, size_t body_len) {
   std::string h = "POST " + u.path + " HTTP/1.1\r\n";
   h += "Host: " + u.host + "\r\n";
   h += "Content-Type: application/json\r\n";
   h += "Content-Length: " + std::to_string(body_len) + "\r\n";
   h += "User-Agent: JPEQLITE/0.1\r\n";
-  h += "Connection: close\r\n\r\n";
+  h += "Connection: keep-alive\r\n\r\n";
   return h;
 }
 

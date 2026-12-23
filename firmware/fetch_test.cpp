@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "JPEQLITE/src/fetch/http_get.hpp"
+#include "JPEQLITE/src/fetch/heap_guard.hpp"
 #include "JPEQLITE/src/fetch/ws_client.hpp"
 
 using namespace jpeq_fetch;
@@ -511,6 +512,45 @@ static void testFetchBackoffAndLogGate() {
   CHECK(g.should_log_failure(601000));  // new outage logs at once
 }
 
+static void testHeapGuardAndStagger() {
+  using namespace jpeq_fetch;
+  // Device state 2026-12-23 13:27: heap=25388 max=7668
+  // reserve=16384, both EEW sockets up -> non-urgent defers.
+  CHECK(heapGuardShouldDefer(false, true, 25388, 7668, 16384,
+                             0, 20000));
+  // Urgent never defers, whatever the heap.
+  CHECK(!heapGuardShouldDefer(true, true, 25388, 7668, 16384,
+                              0, 20000));
+  // One EEW socket down: second context fits, no deferral.
+  CHECK(!heapGuardShouldDefer(false, false, 25388, 7668, 16384,
+                              0, 20000));
+  // Cap reached: proceeds, nothing held forever.
+  CHECK(!heapGuardShouldDefer(false, true, 25388, 7668, 16384,
+                              20000, 20000));
+  // Roomy heap: no deferral.
+  CHECK(!heapGuardShouldDefer(false, true, 60000, 30000, 16384,
+                              0, 20000));
+  // Free heap roomy but no contiguous block (reserve lost):
+  // defers on the block condition alone.
+  CHECK(heapGuardShouldDefer(false, true, 60000, 7668, 0,
+                             0, 20000));
+  // Reserve counts as the handshake block: same max_block with
+  // a 16 KiB reserve and roomy free heap does not defer.
+  CHECK(!heapGuardShouldDefer(false, true, 60000, 7668, 16384,
+                              0, 20000));
+  // Threshold boundaries are strict (<).
+  CHECK(!heapGuardShouldDefer(false, true, kHeapGuardFreeThreshold,
+                              kHeapGuardBlockThreshold, 0, 0, 20000));
+  CHECK(heapGuardShouldDefer(false, true,
+                             kHeapGuardFreeThreshold - 1,
+                             kHeapGuardBlockThreshold, 0, 0, 20000));
+  // Reconnect stagger: bounded spread, zero spread is identity.
+  CHECK(reconnectStaggerMs(3000, 0, 2000) == 3000);
+  CHECK(reconnectStaggerMs(3000, 1999, 2000) == 4999);
+  CHECK(reconnectStaggerMs(3000, 2000, 2000) == 3000);
+  CHECK(reconnectStaggerMs(3000, 0xFFFFFFFFu, 0) == 3000);
+}
+
 int main() {
   testWsEncodeDecodeRoundTrip();
   testWsServerFrameParsing();
@@ -524,6 +564,7 @@ int main() {
   testHttpRetryPolicy();
   testFetchSessionBudget();
   testFetchBackoffAndLogGate();
+  testHeapGuardAndStagger();
   std::printf("fetch_test: %d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

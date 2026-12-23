@@ -134,6 +134,7 @@
 #include "src/vendor/jpeqlite/sha256.hpp"
 #include "src/fetch/ws_client.hpp"
 #include "src/fetch/http_get.hpp"
+#include "src/fetch/heap_guard.hpp"
 #include "src/fetch/ca_roots.hpp"
 #include "src/fetch/smtp_mail.hpp"
 #include "src/state/state_store.hpp"
@@ -260,7 +261,12 @@
 #define JPEQLITE_FW_MINOR 2
 #endif
 #ifndef JPEQLITE_FW_PATCH
-#define JPEQLITE_FW_PATCH 13
+// 16: marine warnings aggregate 120 s by kind (2026-12-24).
+// 15, not 14: 0.2.14 was already used by a dictionary-only OTA
+// manifest (2026-12-22), and the manifest version space is
+// shared, so the firmware patch skips it to avoid any
+// already-applied comparison swallowing this build.
+#define JPEQLITE_FW_PATCH 16
 #endif
 #define JPEQLITE_STR2(x) #x
 #define JPEQLITE_STR(x) JPEQLITE_STR2(x)
@@ -381,6 +387,10 @@ static SemaphoreHandle_t g_tls_mutex = nullptr;  // one TLS handshake at a time
 // max block, second handshake PSA_ERROR_INSUFFICIENT_MEMORY).
 // Callers hold g_tls_mutex across release..acquire.
 struct SatLine;  // Arduino prototype insertion point is here
+struct DiscordSession;  // defined with the Discord task below
+static bool discord_post_once(DiscordSession& session,
+                              const jpeq_send::WebhookUrl& url,
+                              const std::string& chunk);
 struct FetchHostState;  // fetch backoff state, defined below
 struct RxRaw;  // relay_on_rx prototype is generated up here
 struct TxHeld;  // testall_abort prototype is generated up here
@@ -728,6 +738,38 @@ static void note_tls_handshake_oom(int tls_error_code,
                where,
                (unsigned long)(jpeq_fetch::kWolfxYieldCooldownMs /
                                60000));
+}
+
+// Bounded wait before a non-urgent TLS handshake while the
+// internal heap is tight (src/fetch/heap_guard.hpp).  Only the
+// Discord and mail tasks call this; EEW, weather fetch and LoRa
+// never wait here.  Returns after at most cap_ms; the caller
+// then proceeds whatever the heap state, so a held job cannot
+// stall its queue indefinitely.
+static void heap_guard_wait(bool urgent, uint32_t cap_ms,
+                            const char* where) {
+  const uint32_t start = millis();
+  bool logged = false;
+  while (jpeq_fetch::heapGuardShouldDefer(
+      urgent, g_ws_p2p_up && g_ws_wolfx_up, ESP.getFreeHeap(),
+      ESP.getMaxAllocHeap(), g_tls_reserve_size,
+      millis() - start, cap_ms)) {
+    if (!logged) {
+      logged = true;
+      Serial.printf(
+          "[heap] deferring %s TLS (heap=%lu max=%lu reserve=%u)\n",
+          where, (unsigned long)ESP.getFreeHeap(),
+          (unsigned long)ESP.getMaxAllocHeap(),
+          (unsigned)g_tls_reserve_size);
+    }
+    vTaskDelay(pdMS_TO_TICKS(500));
+  }
+  if (logged)
+    Serial.printf("[heap] %s TLS proceeding after %lu ms wait "
+                  "(heap=%lu max=%lu)\n",
+                  where, (unsigned long)(millis() - start),
+                  (unsigned long)ESP.getFreeHeap(),
+                  (unsigned long)ESP.getMaxAllocHeap());
 }
 
 // Per-telegram trace (2026-12-14): fetch -> queue -> send times
@@ -1600,7 +1642,9 @@ static void mqtt_task(void*) {
   Client* client = JPEQ_MQTT_TLS ? static_cast<Client*>(&tls)
                                  : static_cast<Client*>(&plain);
   uint32_t backoff_ms = 1000;
-  uint64_t next_try_ms = 0;
+  // Stagger the first connect past the EEW WebSockets and the
+  // first fetch cycle so boot-time handshakes do not pile up.
+  uint64_t next_try_ms = millis() + 7000;
   uint64_t last_io_ms = 0;
   bool connected = false;
   for (;;) {
@@ -1674,7 +1718,8 @@ static void mqtt_task(void*) {
         persist_log(LogLvl::kInfo, "[mqtt] connected");
       } else {
         client->stop();
-        next_try_ms = millis() + backoff_ms;
+        next_try_ms = millis() + jpeq_fetch::reconnectStaggerMs(
+            backoff_ms, esp_random(), 2000);
         Serial.printf("[mqtt] connect failed, retry in %lu ms\n",
                       (unsigned long)backoff_ms);
         backoff_ms = backoff_ms < 60000 ? backoff_ms * 2 : 60000;
@@ -1791,59 +1836,121 @@ static bool discord_enqueue(const std::string& text, bool urgent,
   return true;
 }
 
-static bool discord_post_once(const jpeq_send::WebhookUrl& url,
+// One Discord job's connection, reused across its chunks so a
+// multi-chunk post pays one TLS handshake instead of one per
+// chunk (each old per-chunk handshake also closed the held
+// fetch sessions, forcing the next polling cycle to
+// re-handshake: two heap churns per chunk).  Closed at job end;
+// no Discord TLS context is held idle between jobs, so the
+// fetch budget is unchanged outside a post.
+struct DiscordSession {
+  WiFiClientSecure tls;
+  WiFiClient plain;
+  bool open = false;
+  Client* client(bool use_tls) {
+    return use_tls ? static_cast<Client*>(&tls)
+                   : static_cast<Client*>(&plain);
+  }
+  void close() {
+    tls.stop();
+    plain.stop();
+    open = false;
+  }
+};
+
+static bool discord_post_once(DiscordSession& session,
+                              const jpeq_send::WebhookUrl& url,
                               const std::string& chunk) {
   std::string body = jpeq_send::discord_body(chunk);
   std::string head = jpeq_send::discord_http_head(url, body.size());
-  WiFiClientSecure tls;
-  WiFiClient plain;
-  Client* client = url.tls ? static_cast<Client*>(&tls)
-                           : static_cast<Client*>(&plain);
-  if (url.tls) tls.useBuiltinCACertBundle();
-  bool ok;
-  if (url.tls) {
-    // Heap ~23 KiB free with fetch sessions held; third TLS
-    // handshake fails (discord_ok=0). Close fetch sessions
-    // first, same remedy as anomaly mail.
-    close_all_fetch_sessions();
-    xSemaphoreTake(g_tls_mutex, portMAX_DELAY);
-    tls_reserve_release();
-    ok = tls.connect(url.host.c_str(), url.port);
-    tls_reserve_acquire();
-    xSemaphoreGive(g_tls_mutex);
-  } else {
-    ok = plain.connect(url.host.c_str(), url.port, 5000);
-  }
-  if (!ok) {
-    // Third context next to both EEW WebSockets: a -141 here
-    // yields Wolfx so the urgent retry / next post fits.
+  Client* client = session.client(url.tls);
+  if (session.open && !client->connected()) session.close();
+  if (!session.open) {
+    bool ok;
     if (url.tls) {
-      char err[64] = "";
-      note_tls_handshake_oom(tls.lastError(err, sizeof(err)),
-                             "discord");
+      session.tls.useBuiltinCACertBundle();
+      // Heap ~23 KiB free with fetch sessions held; third TLS
+      // handshake fails (discord_ok=0). Close fetch sessions
+      // first, same remedy as anomaly mail.
+      close_all_fetch_sessions();
+      xSemaphoreTake(g_tls_mutex, portMAX_DELAY);
+      tls_reserve_release();
+      ok = session.tls.connect(url.host.c_str(), url.port);
+      tls_reserve_acquire();
+      xSemaphoreGive(g_tls_mutex);
+    } else {
+      ok = session.plain.connect(url.host.c_str(), url.port, 5000);
     }
-    Serial.printf("[discord] connect FAILED heap=%lu\n",
-                  (unsigned long)ESP.getFreeHeap());
-    client->stop();  // failed handshake must not leak its context
+    if (!ok) {
+      // Third context next to both EEW WebSockets: a -141 here
+      // yields Wolfx so the urgent retry / next post fits.
+      if (url.tls) {
+        char err[64] = "";
+        note_tls_handshake_oom(session.tls.lastError(err, sizeof(err)),
+                               "discord");
+      }
+      Serial.printf("[discord] connect FAILED heap=%lu\n",
+                    (unsigned long)ESP.getFreeHeap());
+      session.close();  // failed handshake must not leak its context
+      return false;
+    }
+    session.open = true;
+  }
+  if (client->write(reinterpret_cast<const uint8_t*>(head.data()),
+                    head.size()) != head.size() ||
+      client->write(reinterpret_cast<const uint8_t*>(body.data()),
+                    body.size()) != body.size()) {
+    session.close();
     return false;
   }
-  client->write(reinterpret_cast<const uint8_t*>(head.data()), head.size());
-  client->write(reinterpret_cast<const uint8_t*>(body.data()), body.size());
+  // Drain the whole response (head + framed body) so the
+  // connection can carry the next chunk.  Any framing doubt
+  // closes the session; the status already read still counts.
   std::string resp;
   uint32_t start = millis();
+  jpeq_fetch::HttpResponseHead rhead;
+  size_t head_len = 0;
+  bool head_done = false;
   while (millis() - start < 10000) {
     while (client->available() > 0) {
       int c = client->read();
       if (c < 0) break;
       resp.push_back(static_cast<char>(c));
-      if (resp.find("\r\n") != std::string::npos) goto have_status;
+      if (resp.size() > jpeq_fetch::kHttpMaxHeadBytes + 65536) break;
     }
+    if (!head_done &&
+        jpeq_fetch::parseHttpResponseHead(resp.data(), resp.size(),
+                                          rhead, head_len) ==
+            jpeq_fetch::HttpParseResult::kOk) {
+      head_done = true;
+    }
+    if (head_done) {
+      const size_t have = resp.size() - head_len;
+      if (rhead.status == 204 || rhead.status == 304 ||
+          (rhead.content_length >= 0 &&
+           have >= static_cast<size_t>(rhead.content_length))) {
+        break;
+      }
+      if (rhead.chunked) {
+        jpeq_fetch::ChunkedDecoder decoder(65536);
+        std::string sink;
+        if (decoder.feed(
+                reinterpret_cast<const uint8_t*>(resp.data() + head_len),
+                have, sink) == jpeq_fetch::ChunkedDecoder::Result::kDone)
+          break;
+      }
+      if (rhead.content_length < 0 && !rhead.chunked) break;
+    }
+    if (resp.size() > jpeq_fetch::kHttpMaxHeadBytes + 65536) break;
     if (!client->connected() && client->available() == 0) break;
     vTaskDelay(pdMS_TO_TICKS(10));
   }
-have_status:
   int status = jpeq_send::http_status_code(resp);
-  client->stop();
+  const bool reusable = head_done && !rhead.connection_close &&
+                        (rhead.status == 204 || rhead.status == 304 ||
+                         rhead.chunked || rhead.content_length >= 0) &&
+                        client->connected();
+  if (!reusable) session.close();
   if (status == 200 || status == 204) return true;
   Serial.printf("[discord] POST status=%d\n", status);
   return false;
@@ -1865,18 +1972,24 @@ static void discord_task(void*) {
                    why);
       continue;
     }
+    // Non-urgent copies wait (bounded) for a roomier heap
+    // rather than failing a third-context handshake and
+    // closing the fetch sessions; urgent copies never wait.
+    if (url.tls) heap_guard_wait(job.urgent != 0, 20000, "discord");
     auto chunks = jpeq_send::discord_split(job.text);
     bool all_ok = true;
+    DiscordSession session;
     for (size_t i = 0; i < chunks.size(); ++i) {
       int attempts = job.urgent ? 2 : 1;  // Python: urgent retries once
       bool ok = false;
       for (int a = 0; a < attempts && !ok; ++a) {
-        ok = discord_post_once(url, chunks[i]);
+        ok = discord_post_once(session, url, chunks[i]);
         if (!ok && a + 1 < attempts) vTaskDelay(pdMS_TO_TICKS(1000));
       }
       if (!ok) all_ok = false;
       if (i + 1 < chunks.size()) vTaskDelay(pdMS_TO_TICKS(1000));
     }
+    session.close();
     if (all_ok) ++g_send.discord_ok; else ++g_send.discord_fail;
     Serial.printf("[discord] POST %s chunks=%lu heap=%lu\n", all_ok ? "ok" : "FAILED", (unsigned long)chunks.size(), (unsigned long)ESP.getFreeHeap());
     persist_logf(all_ok ? LogLvl::kInfo : LogLvl::kWarn,
@@ -3523,6 +3636,7 @@ static const char* offer_result_name(
     case R::kBadFrame: return "BAD";
     case R::kNothingQueued: return "NOTHING";
     case R::kDisabled: return "DISABLED";
+    case R::kBuffered: return "BUFFERED";
   }
   return "?";
 }
@@ -3702,6 +3816,24 @@ static void router_task(void*) {
     if (xQueueReceive(g_router_queue, &item, pdMS_TO_TICKS(1000)) ==
         pdTRUE) {
       offer_frame_locked(item);
+    }
+    // Marine aggregation (2026-12-24): the held Dc14 batch is
+    // due 120 s after its first frame; this 1 s tick sends it.
+    // Marine priority is unchanged, so urgent traffic queued
+    // meanwhile still goes first.
+    if (g_pipeline &&
+        xSemaphoreTake(g_pipeline_mutex, pdMS_TO_TICKS(100)) ==
+            pdTRUE) {
+      int queued = g_pipeline->flush_marine(now_epoch_sec());
+      std::vector<std::string> lines;
+      if (queued > 0) lines = g_pipeline->last_lines();
+      xSemaphoreGive(g_pipeline_mutex);
+      if (queued > 0) {
+        persist_logf(LogLvl::kInfo,
+                     "[marine] aggregated batch queued lines=%lu %s",
+                     (unsigned long)lines.size(),
+                     lines.empty() ? "" : lines[0].c_str());
+      }
     }
     // Deferred network EEW and weather collection live in
     // ws_p2p_task / net_task respectively.
@@ -4379,7 +4511,9 @@ static void ws_p2p_task(void*) {
         persist_log(LogLvl::kInfo, "[ws] P2PQuake connected");
       } else {
         g_health_p2pquake.recordFailure(now_epoch_sec());
-        next_connect_ms = millis() + backoff.nextDelaySec() * 1000;
+        next_connect_ms = millis() + jpeq_fetch::reconnectStaggerMs(
+            static_cast<uint32_t>(backoff.nextDelaySec()) * 1000,
+            esp_random(), 2000);
         Serial.printf("[ws] P2PQuake connect failed (%s http=%d "
                       "heap=%u max=%u), retry in %ds\n",
                       p2p.lastConnectError(), p2p.lastHttpStatus(),
@@ -4405,7 +4539,9 @@ static void ws_p2p_task(void*) {
         // reconnects.
         p2p.disconnect(false);
         g_health_p2pquake.recordFailure(now_epoch_sec());
-        next_connect_ms = millis() + backoff.nextDelaySec() * 1000;
+        next_connect_ms = millis() + jpeq_fetch::reconnectStaggerMs(
+            static_cast<uint32_t>(backoff.nextDelaySec()) * 1000,
+            esp_random(), 2000);
         Serial.println("[ws] P2PQuake silent 60s, dropping "
                        "(Wolfx covers)");
       }
@@ -4423,7 +4559,9 @@ static void ws_p2p_task(void*) {
         busy = true;
       if (n < 0) {
         g_health_p2pquake.recordFailure(now_epoch_sec());
-        next_connect_ms = millis() + backoff.nextDelaySec() * 1000;
+        next_connect_ms = millis() + jpeq_fetch::reconnectStaggerMs(
+            static_cast<uint32_t>(backoff.nextDelaySec()) * 1000,
+            esp_random(), 2000);
         Serial.println("[ws] P2PQuake disconnected");
         persist_log(LogLvl::kWarn, "[ws] P2PQuake disconnected");
       }
@@ -4460,7 +4598,9 @@ static void ws_wolfx_task(void*) {
   auto ws_cfg = cfg_snapshot();
   jpeq_lite::Backoff backoff(ws_cfg.ws_backoff_init_sec,
                              ws_cfg.ws_backoff_max_sec);
-  uint64_t next_connect_ms = 0;
+  // Boot stagger only: P2PQuake (primary) handshakes first.
+  // Reconnects after a drop are not delayed beyond backoff.
+  uint64_t next_connect_ms = millis() + 3000;
   uint64_t next_ping_ms = millis() + 30000;
   for (;;) {
     if (WiFi.status() != WL_CONNECTED) {
@@ -4492,7 +4632,9 @@ static void ws_wolfx_task(void*) {
         persist_log(LogLvl::kInfo, "[ws] Wolfx connected");
       } else {
         g_health_wolfx.recordFailure(now_epoch_sec());
-        next_connect_ms = millis() + backoff.nextDelaySec() * 1000;
+        next_connect_ms = millis() + jpeq_fetch::reconnectStaggerMs(
+            static_cast<uint32_t>(backoff.nextDelaySec()) * 1000,
+            esp_random(), 2000);
         Serial.printf("[ws] Wolfx connect failed (%s http=%d), "
                       "retry in %ds\n",
                       wolfx.lastConnectError(),
@@ -4517,7 +4659,9 @@ static void ws_wolfx_task(void*) {
         busy = true;
       if (n < 0) {
         g_health_wolfx.recordFailure(now_epoch_sec());
-        next_connect_ms = millis() + backoff.nextDelaySec() * 1000;
+        next_connect_ms = millis() + jpeq_fetch::reconnectStaggerMs(
+            static_cast<uint32_t>(backoff.nextDelaySec()) * 1000,
+            esp_random(), 2000);
         Serial.println("[ws] Wolfx disconnected");
         persist_log(LogLvl::kWarn, "[ws] Wolfx disconnected");
       }
@@ -5194,6 +5338,10 @@ static void mail_task(void*) {
       // the pending backlog passes its pressure bound.
       // (jpeqtx@gmail.com in send_config.h).  Body is a short
       // note only; the log itself is never mail body text.
+      // Log mail is the long-outage fallback; it can wait
+      // (bounded) for a roomier heap instead of squeezing a
+      // third TLS context next to both EEW WebSockets.
+      heap_guard_wait(false, 300000, "log-mail");
       bool all_ok =
           job.log_attachments && !job.log_attachments->empty();
       std::size_t total = all_ok ? job.log_attachments->size() : 0;
@@ -5247,6 +5395,7 @@ static void mail_task(void*) {
     // error code to yield Wolfx on, but a heap that cannot
     // hold three contexts yields via the 60 s fetch cycle's
     // -141 first, and mail retries after that.
+    heap_guard_wait(false, 300000, "mail");
     xSemaphoreTake(g_tls_mutex, portMAX_DELAY);
     close_all_fetch_sessions_locked();
     tls_reserve_release();
@@ -6474,15 +6623,80 @@ static void typhoon_marine_cycle() {
     return out;
   };
   std::string when = jst_now_display();
+  // Fetch marine (2026-12-24): the snapshot diff is already
+  // the complete set, so group by kind immediately (no 120 s
+  // wait; that wait exists only because satellite Dc14
+  // arrives frame by frame).  Title once, [MW] kind: code |
+  // code lines <=200 B, same form as the satellite path.
+  // This path keeps its own snapshot state and is not merged
+  // into the satellite aggregation buffer: the two paths
+  // carry different identities (area code vs region), and
+  // merging them would break each path's dedup.
+  auto send_grouped = [&](const std::vector<std::string>& items,
+                          bool lifted) {
+    std::vector<std::pair<std::string, std::vector<std::string>>>
+        groups;
+    for (const auto& item : items) {
+      std::string rendered = kind_en(item);
+      size_t sep = rendered.rfind(": ");
+      std::string prefix =
+          "[MW] " + (lifted ? std::string("<LIFTED> ")
+                            : rendered.substr(0, sep));
+      std::string area = rendered.substr(sep + 2);
+      if (lifted) prefix = "[MW] <LIFTED>: " + rendered.substr(0, sep);
+      auto it = std::find_if(
+          groups.begin(), groups.end(),
+          [&](const auto& g) { return g.first == prefix; });
+      if (it == groups.end()) {
+        groups.push_back({prefix, {}});
+        it = groups.end() - 1;
+      }
+      if (std::find(it->second.begin(), it->second.end(), area) ==
+          it->second.end())
+        it->second.push_back(area);
+    }
+    bool title_sent = false;
+    for (const auto& g : groups) {
+      std::string line = g.first + ": ";
+      bool first_area = true;
+      auto emit = [&](const std::string& l) {
+        if (!title_sent) {
+          send2("[[MARINE WARNING]] " + when, l);
+          title_sent = true;
+        } else {
+          if (xSemaphoreTake(g_pipeline_mutex, portMAX_DELAY) ==
+              pdTRUE) {
+            g_pipeline->offer_network_text(
+                l, jpeq_lite::normalPriorityForText(l),
+                now_epoch_sec(), false, "");
+            xSemaphoreGive(g_pipeline_mutex);
+          }
+        }
+      };
+      for (const auto& area : g.second) {
+        std::string add = first_area ? area : " | " + area;
+        if (!first_area && line.size() + add.size() > 200) {
+          emit(line);
+          line = g.first + ": " + area;
+        } else {
+          line += add;
+        }
+        first_area = false;
+      }
+      emit(line);
+    }
+  };
+  std::vector<std::string> marine_new, marine_lifted;
   for (const auto& item : marine_now)
     if (std::find(marine_snapshot->begin(), marine_snapshot->end(),
                   item) == marine_snapshot->end())
-      send2("[[MARINE WARNING]] " + when, "[MW] " + kind_en(item));
+      marine_new.push_back(item);
   for (const auto& item : *marine_snapshot)
     if (std::find(marine_now.begin(), marine_now.end(), item) ==
         marine_now.end())
-      send2("[[MARINE WARNING]] " + when,
-            "[MW] <LIFTED>: " + kind_en(item));
+      marine_lifted.push_back(item);
+  send_grouped(marine_new, false);
+  send_grouped(marine_lifted, true);
   marine_snapshot = marine_now;
 }
 
@@ -9879,16 +10093,29 @@ void setup() {
                 (unsigned)g_tls_reserve_size,
                 (unsigned)ESP.getFreeHeap(),
                 (unsigned)ESP.getMaxAllocHeap());
+  // Large non-urgent queues live in PSRAM (2026-12-23 heap
+  // work): their storage was ~20 KiB of internal RAM (Discord
+  // 2x2 KiB, mail 4x~1.9 KiB, hist 8x640 B, MQTT 8x~420 B,
+  // direct/rx/relay-inject ~10 KiB more), the same order as
+  // the whole free heap measured on device (25 KiB).  The EEW
+  // and router queues stay internal: satellite urgent path,
+  // no PSRAM latency or cache-disable interaction.  Fall back
+  // to internal allocation if PSRAM creation ever fails.
+  auto queue_psram = [](UBaseType_t len, UBaseType_t item) {
+    QueueHandle_t q = xQueueCreateWithCaps(
+        len, item, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    return q ? q : xQueueCreate(len, item);
+  };
   g_pipeline_mutex = xSemaphoreCreateMutex();
   g_spi_mutex = xSemaphoreCreateMutex();
   g_lat_mutex = xSemaphoreCreateMutex();
   g_disp_mutex = xSemaphoreCreateMutex();
   g_eew_queue = xQueueCreate(8, sizeof(SatLine));
   g_router_queue = xQueueCreate(16, sizeof(SatLine));
-  g_mqtt_queue = xQueueCreate(8, sizeof(MqttJob));
-  g_rx_queue = xQueueCreate(8, sizeof(RxRaw));
+  g_mqtt_queue = queue_psram(8, sizeof(MqttJob));
+  g_rx_queue = queue_psram(8, sizeof(RxRaw));
   // 16: NAK/NodeInfo-request jobs now queue a primary + own copy.
-  g_direct_queue = xQueueCreate(16, sizeof(TxDirect));
+  g_direct_queue = queue_psram(16, sizeof(TxDirect));
   g_dm_mutex = xSemaphoreCreateMutex();
   g_state_mutex = xSemaphoreCreateMutex();
   g_tls_mutex = xSemaphoreCreateMutex();
@@ -9899,13 +10126,13 @@ void setup() {
   g_ota_mutex = xSemaphoreCreateMutex();
   g_relay_mutex = xSemaphoreCreateMutex();
   g_testall_mutex = xSemaphoreCreateMutex();
-  g_relay_inject_queue = xQueueCreate(16, sizeof(RxRaw));
-  g_pace_queue = xQueueCreate(2, sizeof(PaceRequest));
-  // 2 x 2 KiB jobs: a 16-deep queue cost 32 KiB of internal heap
-  // and starved TLS handshakes (free heap was 53 KiB on device).
-  g_discord_queue = xQueueCreate(2, sizeof(DiscordJob));
-  g_mail_queue = xQueueCreate(4, sizeof(MailJob));
-  g_hist_queue = xQueueCreate(8, sizeof(HistLine));
+  g_relay_inject_queue = queue_psram(16, sizeof(RxRaw));
+  g_pace_queue = queue_psram(2, sizeof(PaceRequest));
+  // 2 x 2 KiB jobs in PSRAM (above); depth stays 2 so a burst
+  // of non-urgent copies cannot build a long stale backlog.
+  g_discord_queue = queue_psram(2, sizeof(DiscordJob));
+  g_mail_queue = queue_psram(4, sizeof(MailJob));
+  g_hist_queue = queue_psram(8, sizeof(HistLine));
 
   mount_littlefs();
   load_runtime_config();
