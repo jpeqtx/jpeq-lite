@@ -411,8 +411,9 @@ int main(int argc, char** argv) {
             0);
       CHECK(gpipe.last_lines()[1].rfind("[MW] Dense fog: ", 0) == 0);
       while (gpipe.pop()) {}
-      // Region changing again inside the window: latest wins,
-      // the earlier buffered entry is replaced, not duplicated.
+      // Region gaining another kind inside the window: both
+      // kinds stay (per-kind state, 2026-12-24 fix); the
+      // earlier fog entry is not replaced by the storm.
       CHECK(gpipe.offer_satellite_frame(
                 marine_multi(25, 507, {{11, 309}, {11, 310}}),
                 kEpoch + 620) == OfferResult::kBuffered);
@@ -432,7 +433,7 @@ int main(int argc, char** argv) {
         }
         if (l.rfind("[MW] <Lv.3> Storm: ", 0) == 0) ++storm_lines;
       }
-      CHECK(fog_areas == 1 && storm_lines == 1);
+      CHECK(fog_areas == 2 && storm_lines == 1);
       while (gpipe.pop()) {}
       // Many areas of one kind split at <=200 B with the same
       // prefix repeated on continuation lines.
@@ -455,6 +456,339 @@ int main(int argc, char** argv) {
       CHECK(gpipe.offer_satellite_frame(
                 marine_multi(27, 510, {{10, 400}}), kEpoch + 980) ==
             OfferResult::kSuppressedArbiter);
+    }
+    // Marine per-kind state (2026-12-24 fix): one region can
+    // carry wind + icing + dense fog at once.  The sent-state
+    // key is (region, kind category), so repeats of the whole
+    // set are DUP instead of each kind looking like a change
+    // of the previous one every aggregation window.
+    {
+      Pipeline kpipe(&dcr_dict);
+      auto marine_multi = [&](int minute, uint32_t seq,
+                              std::vector<std::pair<int, int>> sites) {
+        Builder bd = mt43(1, 14, 12, 8, 7, minute, 0);
+        for (size_t i = 0; i < sites.size(); ++i) {
+          bd.put(53 + 19 * (int)i, 5, sites[i].first);
+          bd.put(58 + 19 * (int)i, 14, sites[i].second);
+        }
+        dcr::Frame fr;
+        CHECK(dcr::parseLine(dcr1_line(bd, 43, seq, kEpoch, 56, 0),
+                             fr));
+        return fr;
+      };
+      // Same region 600: Gale + Icing + Dense fog in one frame.
+      CHECK(kpipe.offer_satellite_frame(
+                marine_multi(30, 601,
+                             {{21, 600}, {10, 600}, {11, 600}}),
+                kEpoch) == OfferResult::kBuffered);
+      CHECK(kpipe.flush_marine(kEpoch + 120) > 0);
+      CHECK(kpipe.last_lines().size() == 4);  // title + 3 kinds
+      int titles = 0;
+      for (const auto& l : kpipe.last_lines()) {
+        CHECK(l.size() <= 200);
+        if (l.rfind("[[MARINE WARNING]]", 0) == 0) ++titles;
+      }
+      CHECK(titles == 1);
+      while (kpipe.pop()) {}
+      // #MW DM reply lists all three kinds for the region.
+      CHECK(kpipe.marine_dm_entries().size() == 3);
+      // Repeats of the same set (whole, and split across
+      // frames in a different order) send nothing again.
+      CHECK(kpipe.offer_satellite_frame(
+                marine_multi(31, 602,
+                             {{21, 600}, {10, 600}, {11, 600}}),
+                kEpoch + 300) ==
+            OfferResult::kSuppressedArbiter);
+      CHECK(kpipe.offer_satellite_frame(
+                marine_multi(32, 603, {{10, 600}}), kEpoch + 360) ==
+            OfferResult::kSuppressedArbiter);
+      CHECK(kpipe.offer_satellite_frame(
+                marine_multi(33, 604, {{11, 600}, {21, 600}}),
+                kEpoch + 420) ==
+            OfferResult::kSuppressedArbiter);
+      CHECK(kpipe.queue_size() == 0);
+      // Fetch-path marine text (own snapshot identity in the
+      // sketch) must not erase the satellite per-kind state.
+      kpipe.offer_network_text("[MW] Dense fog: (code 1234)", 5,
+                               kEpoch + 430);
+      kpipe.offer_network_text("[MW] <LIFTED>: Dense fog: "
+                               "(code 1234)",
+                               5, kEpoch + 440);
+      while (kpipe.pop()) {}
+      CHECK(kpipe.marine_dm_entries().size() == 3);
+      CHECK(kpipe.offer_satellite_frame(
+                marine_multi(34, 605,
+                             {{21, 600}, {10, 600}, {11, 600}}),
+                kEpoch + 480) ==
+            OfferResult::kSuppressedArbiter);
+      // Wind level change resends only the wind category; the
+      // unchanged fog in the same frame stays suppressed.
+      CHECK(kpipe.offer_satellite_frame(
+                marine_multi(35, 606, {{22, 600}, {11, 600}}),
+                kEpoch + 540) == OfferResult::kBuffered);
+      CHECK(kpipe.flush_marine(kEpoch + 660) > 0);
+      CHECK(kpipe.last_lines().size() == 2);  // title + wind only
+      CHECK(kpipe.last_lines()[1].rfind(
+                "[MW] <U/G Lv.3> Storm: ", 0) == 0);
+      while (kpipe.pop()) {}
+      CHECK(kpipe.marine_dm_entries().size() == 3);
+      // Lift clears every category of the region, one line;
+      // a duplicate lift site in the same frame stays one.
+      CHECK(kpipe.offer_satellite_frame(
+                marine_multi(36, 607, {{0, 600}, {0, 600}}),
+                kEpoch + 720) == OfferResult::kBuffered);
+      CHECK(kpipe.flush_marine(kEpoch + 840) > 0);
+      int lift_lines = 0;
+      for (const auto& l : kpipe.last_lines())
+        if (l.rfind("[MW] <LIFTED>: ", 0) == 0) ++lift_lines;
+      CHECK(lift_lines == 1);
+      CHECK(kpipe.last_lines().size() == 2);  // title + lift
+      while (kpipe.pop()) {}
+      CHECK(kpipe.marine_dm_entries().empty());
+      CHECK(kpipe.offer_satellite_frame(
+                marine_multi(37, 608, {{0, 600}}), kEpoch + 900) ==
+            OfferResult::kSuppressedArbiter);
+      // Absence from a frame is not a lift: region 601 fog
+      // stays known while other regions report.
+      CHECK(kpipe.offer_satellite_frame(
+                marine_multi(38, 609, {{11, 601}}), kEpoch + 960) ==
+            OfferResult::kBuffered);
+      CHECK(kpipe.flush_marine(kEpoch + 1080) > 0);
+      while (kpipe.pop()) {}
+      CHECK(kpipe.offer_satellite_frame(
+                marine_multi(39, 610, {{10, 602}}), kEpoch + 1140) ==
+            OfferResult::kBuffered);
+      CHECK(kpipe.flush_marine(kEpoch + 1260) > 0);
+      while (kpipe.pop()) {}
+      CHECK(kpipe.marine_dm_entries().size() == 2);
+    }
+    // Title suppression persists across reboot (2026-12-24
+    // fix), old state form migrates, corrupt state is skipped.
+    {
+      Pipeline before(&dcr_dict);
+      auto marine_multi = [&](int minute, uint32_t seq,
+                              std::vector<std::pair<int, int>> sites) {
+        Builder bd = mt43(1, 14, 12, 8, 7, minute, 0);
+        for (size_t i = 0; i < sites.size(); ++i) {
+          bd.put(53 + 19 * (int)i, 5, sites[i].first);
+          bd.put(58 + 19 * (int)i, 14, sites[i].second);
+        }
+        dcr::Frame fr;
+        CHECK(dcr::parseLine(dcr1_line(bd, 43, seq, kEpoch, 56, 0),
+                             fr));
+        return fr;
+      };
+      CHECK(before.offer_satellite_frame(
+                marine_multi(40, 701, {{10, 700}}), kEpoch) ==
+            OfferResult::kBuffered);
+      CHECK(before.flush_marine(kEpoch + 120) > 0);
+      CHECK(before.last_lines()[0].rfind("[[MARINE WARNING]]",
+                                          0) == 0);
+      while (before.pop()) {}
+      std::string state = before.serialize_state();
+      // Reboot inside the next aggregation of the same
+      // announcement: restore, buffer a new kind under the
+      // same title, flush -- the title must not repeat.
+      Pipeline after(&dcr_dict);
+      CHECK(after.restore_state(state) > 0);
+      CHECK(after.offer_satellite_frame(
+                marine_multi(40, 702, {{11, 701}}), kEpoch + 180) ==
+            OfferResult::kBuffered);
+      CHECK(after.flush_marine(kEpoch + 300) > 0);
+      CHECK(after.last_lines().size() == 1);
+      CHECK(after.last_lines()[0].rfind("[MW] Dense fog: ", 0) ==
+            0);
+      while (after.pop()) {}
+      // Old form (one code per region, up to 0.2.16) migrates:
+      // the recorded kind stays DUP; a kind the old form never
+      // recorded sends once, then settles.
+      Pipeline migrated(&dcr_dict);
+      CHECK(migrated.restore_state(
+                "JPEQLITE-STATE 1\nM\t800\t21\n") == 1);
+      CHECK(migrated.offer_satellite_frame(
+                marine_multi(41, 703, {{21, 800}}), kEpoch) ==
+            OfferResult::kSuppressedArbiter);
+      CHECK(migrated.offer_satellite_frame(
+                marine_multi(42, 704, {{11, 800}}), kEpoch + 60) ==
+            OfferResult::kBuffered);
+      CHECK(migrated.flush_marine(kEpoch + 180) > 0);
+      while (migrated.pop()) {}
+      CHECK(migrated.offer_satellite_frame(
+                marine_multi(43, 705,
+                             {{21, 800}, {11, 800}}),
+                kEpoch + 240) ==
+            OfferResult::kSuppressedArbiter);
+      // Corrupt state lines are skipped; boot proceeds with
+      // no state instead of failing.
+      Pipeline corrupt(&dcr_dict);
+      CHECK(corrupt.restore_state(
+                "JPEQLITE-STATE 1\n"
+                "M\t99999\t99\t99\n"
+                "M\tx\ty\n"
+                "M\t800\t11\t21\n"
+                "T\t-5\tfoo\n"
+                "T\t123\t\n"
+                "garbage line\n") == 0);
+      CHECK(corrupt.marine_dm_entries().empty());
+      CHECK(corrupt.offer_satellite_frame(
+                marine_multi(44, 706, {{21, 800}}), kEpoch) ==
+            OfferResult::kBuffered);
+      CHECK(corrupt.flush_marine(kEpoch + 120) > 0);
+      while (corrupt.pop()) {}
+    }
+    // Different announcement time: the held batch is sent
+    // first, then the new batch aggregates on its own window.
+    // 200-byte split keeps one title.
+    {
+      Pipeline dpipe(&dcr_dict);
+      auto marine_multi = [&](int minute, uint32_t seq,
+                              std::vector<std::pair<int, int>> sites) {
+        Builder bd = mt43(1, 14, 12, 8, 7, minute, 0);
+        for (size_t i = 0; i < sites.size(); ++i) {
+          bd.put(53 + 19 * (int)i, 5, sites[i].first);
+          bd.put(58 + 19 * (int)i, 14, sites[i].second);
+        }
+        dcr::Frame fr;
+        CHECK(dcr::parseLine(dcr1_line(bd, 43, seq, kEpoch, 56, 0),
+                             fr));
+        return fr;
+      };
+      CHECK(dpipe.offer_satellite_frame(
+                marine_multi(50, 801, {{10, 900}}), kEpoch) ==
+            OfferResult::kBuffered);
+      CHECK(dpipe.queue_size() == 0);
+      CHECK(dpipe.offer_satellite_frame(
+                marine_multi(51, 802, {{11, 901}}), kEpoch + 20) ==
+            OfferResult::kBuffered);
+      // Held minute-50 batch went out on the title change.
+      CHECK(dpipe.queue_size() > 0);
+      CHECK(dpipe.last_lines().size() == 2);
+      CHECK(dpipe.last_lines()[1].rfind("[MW] Icing: ", 0) == 0);
+      while (dpipe.pop()) {}
+      CHECK(dpipe.flush_marine(kEpoch + 139) == 0);
+      CHECK(dpipe.flush_marine(kEpoch + 140) > 0);
+      CHECK(dpipe.last_lines().size() == 2);
+      CHECK(dpipe.last_lines()[0].rfind("[[MARINE WARNING]]",
+                                         0) == 0);
+      CHECK(dpipe.last_lines()[1].rfind("[MW] Dense fog: ", 0) ==
+            0);
+      while (dpipe.pop()) {}
+      // Many areas, one kind: lines and queued chunks stay
+      // within 200 bytes and the title appears once.
+      std::vector<std::pair<int, int>> many;
+      for (int i = 0; i < 8; ++i) many.push_back({10, 1000 + i});
+      CHECK(dpipe.offer_satellite_frame(
+                marine_multi(52, 803, many), kEpoch + 200) ==
+            OfferResult::kBuffered);
+      CHECK(dpipe.flush_marine(kEpoch + 320) > 0);
+      int titles = 0, icing_lines = 0;
+      for (const auto& l : dpipe.last_lines()) {
+        CHECK(l.size() <= 200);
+        if (l.rfind("[[MARINE WARNING]]", 0) == 0) ++titles;
+        if (l.rfind("[MW] Icing: ", 0) == 0) ++icing_lines;
+      }
+      if (titles != 1)
+        for (const auto& l : dpipe.last_lines())
+          std::printf("marine-split line: %s\n", l.c_str());
+      CHECK(titles == 1);
+      CHECK(icing_lines >= 2);
+      while (auto item = dpipe.pop()) CHECK(item->text.size() <= 200);
+    }
+    // marine_min_level with per-kind state: a downgrade below
+    // the threshold still notifies once (wind category), the
+    // fog entry neither erases the wind level nor blocks the
+    // lift of a fog-only region.
+    {
+      Pipeline lpipe(&dcr_dict);
+      auto cfg = jpeq_lite::runtime_config::defaults();
+      cfg.marine_min_level = 2;
+      lpipe.set_runtime_config(cfg);
+      auto marine_multi = [&](int minute, uint32_t seq,
+                              std::vector<std::pair<int, int>> sites) {
+        Builder bd = mt43(1, 14, 12, 8, 7, minute, 0);
+        for (size_t i = 0; i < sites.size(); ++i) {
+          bd.put(53 + 19 * (int)i, 5, sites[i].first);
+          bd.put(58 + 19 * (int)i, 14, sites[i].second);
+        }
+        dcr::Frame fr;
+        CHECK(dcr::parseLine(dcr1_line(bd, 43, seq, kEpoch, 56, 0),
+                             fr));
+        return fr;
+      };
+      CHECK(lpipe.offer_satellite_frame(
+                marine_multi(53, 901, {{21, 1100}, {11, 1100}}),
+                kEpoch) == OfferResult::kBuffered);
+      CHECK(lpipe.flush_marine(kEpoch + 120) > 0);
+      while (lpipe.pop()) {}
+      // Downgrade Lv.2 -> Lv.1: notified once as D/G.
+      CHECK(lpipe.offer_satellite_frame(
+                marine_multi(54, 902, {{20, 1100}}), kEpoch + 180) ==
+            OfferResult::kBuffered);
+      CHECK(lpipe.flush_marine(kEpoch + 300) > 0);
+      CHECK(lpipe.last_lines().size() == 2);
+      CHECK(lpipe.last_lines()[1].rfind(
+                "[MW] <D/G Lv.1> Wind: ", 0) == 0);
+      while (lpipe.pop()) {}
+      // Fog repeat still DUP after the wind change.
+      CHECK(lpipe.offer_satellite_frame(
+                marine_multi(55, 903, {{11, 1100}}), kEpoch + 360) ==
+            OfferResult::kSuppressedArbiter);
+      // Lift of a fog-only region passes the level gate
+      // because a warning of some kind is known.
+      CHECK(lpipe.offer_satellite_frame(
+                marine_multi(56, 904, {{11, 1101}}), kEpoch + 420) ==
+            OfferResult::kBuffered);
+      CHECK(lpipe.flush_marine(kEpoch + 540) > 0);
+      while (lpipe.pop()) {}
+      CHECK(lpipe.offer_satellite_frame(
+                marine_multi(57, 905, {{0, 1101}}), kEpoch + 600) ==
+            OfferResult::kBuffered);
+      CHECK(lpipe.flush_marine(kEpoch + 720) > 0);
+      CHECK(lpipe.last_lines().size() == 2);
+      CHECK(lpipe.last_lines()[1].rfind("[MW] <LIFTED>: ", 0) ==
+            0);
+      while (lpipe.pop()) {}
+    }
+    // Aggregation buffer cap (2026-12-24 panic audit): an
+    // announcement stream adding distinct areas without end
+    // flushes early at the cap instead of growing the buffer
+    // without limit; the continuation keeps the same title
+    // suppressed and every area is recorded once.
+    {
+      Pipeline cpipe(&dcr_dict);
+      auto marine_multi = [&](int minute, uint32_t seq,
+                              std::vector<std::pair<int, int>> sites) {
+        Builder bd = mt43(1, 14, 12, 8, 7, minute, 0);
+        for (size_t i = 0; i < sites.size(); ++i) {
+          bd.put(53 + 19 * (int)i, 5, sites[i].first);
+          bd.put(58 + 19 * (int)i, 14, sites[i].second);
+        }
+        dcr::Frame fr;
+        CHECK(dcr::parseLine(dcr1_line(bd, 43, seq, kEpoch, 56, 0),
+                             fr));
+        return fr;
+      };
+      int early_flushes = 0;
+      for (int f = 0; f < 40; ++f) {
+        std::vector<std::pair<int, int>> sites;
+        for (int i = 0; i < 8; ++i)
+          sites.push_back({10, 2000 + f * 8 + i});
+        CHECK(cpipe.offer_satellite_frame(
+                  marine_multi(58, 1001 + f, sites), kEpoch + f) ==
+              OfferResult::kBuffered);
+        if (cpipe.queue_size() > 0) ++early_flushes;
+        while (cpipe.pop()) {}
+      }
+      CHECK(early_flushes >= 1);  // cap flushed before 120 s
+      CHECK(cpipe.flush_marine(kEpoch + 200, true) > 0);
+      int titles = 0;
+      for (const auto& l : cpipe.last_lines()) {
+        CHECK(l.size() <= 200);
+        if (l.rfind("[[MARINE WARNING]]", 0) == 0) ++titles;
+      }
+      CHECK(titles == 0);  // same announcement: title once total
+      while (cpipe.pop()) {}
+      CHECK(cpipe.marine_dm_entries().size() == 320);
     }
     // Priority ranks (2026-12-17, YNGMT): EEW (2, interrupt)
     // first, then tsunami (3), EQ (4), marine (5).

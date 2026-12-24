@@ -96,6 +96,18 @@ struct PipelineCounters {
   uint64_t below_threshold = 0;      // satellite EEW/EQ under threshold
 };
 
+// Marine sent-state key (2026-12-24 fix): one region can carry
+// several warning kinds at once (wind + dense fog + icing), so
+// the state key is (region, kind category), not the region
+// alone.  Wind levels (codes 20-23) share one category so a
+// level change replaces the previous wind entry; every other
+// code is its own category.  Code 0 (lifted) is category 0 and
+// clears every category of the region.
+inline int marine_category(int code) {
+  return (code >= 20 && code <= 23) ? 20 : code;
+}
+using MarineKey = std::pair<int64_t, int>;  // (region, category)
+
 class Pipeline {
  public:
   // dict may be nullptr (degraded rendering, visible code markers).
@@ -182,13 +194,14 @@ class Pipeline {
         if (level == 0) {
           if (site.a != 0) return true;  // fog/icing/swell/other
           // Lifted: send when all-send default, or this region
-          // had a sent warning to close.
+          // had a sent (or still buffered) warning of any kind
+          // to close.
           if (cfg_.marine_min_level <= 1) return true;
-          if (marine_level_.count(site.pl)) return true;
+          if (marine_any_known(site.pl)) return true;
           continue;
         }
         if (level >= cfg_.marine_min_level) return true;
-        auto it = marine_level_.find(site.pl);
+        auto it = marine_level_.find(MarineKey{site.pl, 20});
         if (it != marine_level_.end() &&
             it->second >= cfg_.marine_min_level)
           return true;  // downgrade below threshold: notify once
@@ -396,22 +409,50 @@ class Pipeline {
         // sent (subscribers never saw the warning).
         std::vector<jpeq_lite::Spec> kept;
         for (auto& spec : specs) {
-          if (!spec.region || !spec.warning) { kept.push_back(spec); continue; }
-          auto it = marine_code_.find(*spec.region);
-          int code = static_cast<int>(*spec.warning);
-          // A region already in the 120 s aggregation buffer
-          // counts at its buffered (latest) code, so a repeat
-          // of the buffered content is DUP and a change
-          // replaces the buffered entry (2026-12-24).
-          auto pend = marine_pending_code_.find(*spec.region);
-          if (pend != marine_pending_code_.end()) {
-            if (pend->second == code) continue;
-          } else {
-            if (it != marine_code_.end() && it->second == code)
-              continue;
-            if (code == 0 && it == marine_code_.end()) continue;
+          if (!spec.region || !spec.warning) {
+            kept.push_back(std::move(spec));
+            continue;
           }
-          kept.push_back(spec);
+          int code = static_cast<int>(*spec.warning);
+          // Unchanged suppression is per (region, category):
+          // the same region carrying wind + fog + icing keeps
+          // one sent entry per kind, so a repeat frame listing
+          // all of them is DUP for every kind instead of each
+          // kind looking like a change of the previous one
+          // (2026-12-24 fix).  A (region, category) already in
+          // the 120 s aggregation buffer counts at its buffered
+          // (latest) code; a change replaces the buffered entry.
+          if (code == 0) {
+            // Lifted clears every category of the region and
+            // is sent once: a repeat lift with nothing known
+            // (sent or buffered) and no buffered warning left
+            // to cancel is DUP.  Absence from a frame is never
+            // treated as a lift.
+            bool pend_warn = false, pend_lift = false;
+            for (const auto& [key, pc] : marine_pending_code_) {
+              if (key.first != *spec.region) continue;
+              if (pc == 0) pend_lift = true; else pend_warn = true;
+            }
+            if (!pend_warn &&
+                (pend_lift || !marine_any_sent(*spec.region)))
+              continue;
+          } else {
+            MarineKey key{*spec.region, marine_category(code)};
+            auto pend = marine_pending_code_.find(key);
+            if (pend != marine_pending_code_.end()) {
+              if (pend->second == code) continue;
+            } else if (!marine_pending_code_.count(
+                           MarineKey{*spec.region, 0})) {
+              // No buffered lift for this region: compare with
+              // the sent entry of this category.  After a
+              // buffered lift the same code is a re-issue and
+              // must send, so the sent comparison is skipped.
+              auto it = marine_code_.find(key);
+              if (it != marine_code_.end() && it->second == code)
+                continue;
+            }
+          }
+          kept.push_back(std::move(spec));
         }
         specs = std::move(kept);
         if (specs.empty()) {
@@ -421,12 +462,6 @@ class Pipeline {
       }
       int prio = satellite_priority(43, m.dc, 0);
       int queued = 0;
-      // Marine/weather remembered levels are updated inside the
-      // renderers before queueing; snapshot them so a queue
-      // drop can roll the whole offer back (below).
-      auto marine_code_snap = marine_code_;
-      auto marine_level_snap = marine_level_;
-      auto weather_level_snap = weather_level_;
       last_push_dup_suppressed_ = false;
       if (m.dc == 14) {
         // Marine only (2026-12-24, YNGMT): one announcement
@@ -456,6 +491,14 @@ class Pipeline {
         }
         return OfferResult::kNothingQueued;
       } else {
+        // Marine/weather remembered levels are updated inside
+        // the renderers before queueing; snapshot them so a
+        // queue drop can roll the whole offer back (below).
+        // Not taken on the marine path above: it returns from
+        // buffer_marine and never rolls back through these.
+        auto marine_code_snap = marine_code_;
+        auto marine_level_snap = marine_level_;
+        auto weather_level_snap = weather_level_;
         for (auto& spec : specs) {
           // EEW cancellation quotes the previous EEW summary when the
           // frame itself cannot carry it (same need as the Python path).
@@ -465,25 +508,26 @@ class Pipeline {
           queued += render_and_queue(spec, prio, nowEpochSec);
           if (m.dc == 1 && m.it != 2) remember_eew_summary(spec);
         }
+        if (queued > 0) {
+          ++state_version_;
+          return OfferResult::kQueued;
+        }
+        if (!last_push_dup_suppressed_) {
+          // Nothing entered the send queue (overflow/oversize):
+          // the dedup/arbiter/marine/weather state recorded
+          // above must not mark this report sent, or its repeat
+          // would be suppressed and it would never go out
+          // (2026-12-22 audit).  Roll the offer back.
+          exact_dedup_.forget(frame);
+          arbiter_.forget(dcr::subjectKey(m));
+          if (!identity.empty())
+            cross_arbiter_.forgetIdentity(identity);
+          marine_code_ = marine_code_snap;
+          marine_level_ = marine_level_snap;
+          weather_level_ = weather_level_snap;
+        }
+        return OfferResult::kNothingQueued;
       }
-      if (queued > 0) {
-        ++state_version_;
-        return OfferResult::kQueued;
-      }
-      if (!last_push_dup_suppressed_) {
-        // Nothing entered the send queue (overflow/oversize):
-        // the dedup/arbiter/marine/weather state recorded above
-        // must not mark this report sent, or its repeat would
-        // be suppressed and it would never go out
-        // (2026-12-22 audit).  Roll the offer back.
-        exact_dedup_.forget(frame);
-        arbiter_.forget(dcr::subjectKey(m));
-        if (!identity.empty()) cross_arbiter_.forgetIdentity(identity);
-        marine_code_ = marine_code_snap;
-        marine_level_ = marine_level_snap;
-        weather_level_ = weather_level_snap;
-      }
-      return OfferResult::kNothingQueued;
     }
     if (frame.mt == 44) {
       dcr::Mt44 m;
@@ -880,7 +924,8 @@ class Pipeline {
   std::vector<std::pair<std::string, std::string>>
   marine_dm_entries() const {
     std::vector<std::pair<std::string, std::string>> out;
-    for (const auto& [region, code] : marine_code_) {
+    for (const auto& [key, code] : marine_code_) {
+      const int64_t region = key.first;
       if (code == 0) continue;
       std::string kind;
       switch (code) {
@@ -900,16 +945,58 @@ class Pipeline {
     }
     return out;
   }
+  // Strict integer field for state restore: the whole field
+  // must be a decimal integer inside [lo, hi].  Anything else
+  // is a corrupt line and is skipped by the caller.
+  static bool parse_state_int(const std::string& text, int64_t lo,
+                              int64_t hi, int64_t& out) {
+    if (text.empty() || text.size() > 12) return false;
+    size_t i = (text[0] == '-') ? 1 : 0;
+    if (i == text.size()) return false;
+    int64_t v = 0;
+    for (; i < text.size(); ++i) {
+      if (text[i] < '0' || text[i] > '9') return false;
+      v = v * 10 + (text[i] - '0');
+      if (v > 9999999999LL) return false;
+    }
+    if (text[0] == '-') v = -v;
+    if (v < lo || v > hi) return false;
+    out = v;
+    return true;
+  }
+  // Any sent marine entry (any category) for the region.
+  bool marine_any_sent(int64_t region) const {
+    auto it = marine_code_.lower_bound(MarineKey{region, 0});
+    return it != marine_code_.end() && it->first.first == region;
+  }
+  // Any sent or buffered marine entry for the region.
+  bool marine_any_known(int64_t region) const {
+    if (marine_any_sent(region)) return true;
+    auto it = marine_pending_code_.lower_bound(MarineKey{region, 0});
+    return it != marine_pending_code_.end() &&
+           it->first.first == region;
+  }
   std::string serialize_state() const {
     std::string o = "JPEQLITE-STATE 1\n";
     o += exact_dedup_.serializeState();
     o += arbiter_.serializeState();
     o += cross_arbiter_.serializeState();
     char buf[96];
-    for (const auto& [region, code] : marine_code_) {
-      std::snprintf(buf, sizeof(buf), "M\t%lld\t%d\n",
-                    (long long)region, code);
+    for (const auto& [key, code] : marine_code_) {
+      std::snprintf(buf, sizeof(buf), "M\t%lld\t%d\t%d\n",
+                    (long long)key.first, key.second, code);
       o += buf;
+    }
+    // Marine title suppression record (2026-12-24 fix): the
+    // 15 min same-title suppression must survive a reboot, or
+    // the title of the announcement already sent goes out
+    // again after restart.
+    if (!last_marine_title_.empty()) {
+      std::snprintf(buf, sizeof(buf), "T\t%lld\t",
+                    (long long)last_marine_title_sec_);
+      o += buf;
+      o += dcr::stateEscape(last_marine_title_);
+      o += "\n";
     }
     for (const auto& [key, level] : weather_level_) {
       o += "W\t" + dcr::stateEscape(key);
@@ -932,12 +1019,46 @@ class Pipeline {
       if (f[0] == "X") n += exact_dedup_.restoreStateLine(f);
       else if (f[0] == "A") n += arbiter_.restoreStateLine(f);
       else if (f[0] == "C") n += cross_arbiter_.restoreStateLine(f);
-      else if (f[0] == "M" && f.size() == 3) {
-        int64_t region = std::atoll(f[1].c_str());
-        int code = std::atoi(f[2].c_str());
-        marine_code_[region] = code;
+      else if (f[0] == "M" && (f.size() == 3 || f.size() == 4)) {
+        // New form: M region category code.  Old form (up to
+        // 0.2.16): M region code, one code per region; it is
+        // migrated by deriving the category from the code, so
+        // the warning kind the old state did record stays DUP
+        // after the update instead of resending once.  Kinds
+        // the old form never recorded cannot be invented;
+        // they send once on their next frame and then settle.
+        // Corrupt lines are skipped, never fatal: a damaged
+        // state file boots with whatever valid lines remain.
+        int64_t region = 0, code64 = 0;
+        int category = 0;
+        bool ok = parse_state_int(f[1], 1, 16383, region) &&
+                  parse_state_int(f.back(), 0, 31, code64) &&
+                  code64 != 0;
+        const int code = static_cast<int>(code64);
+        if (ok && f.size() == 4) {
+          int64_t cat = 0;
+          ok = parse_state_int(f[2], 0, 31, cat) &&
+               cat == marine_category(code);
+          category = static_cast<int>(cat);
+        } else if (ok) {
+          category = marine_category(code);
+        }
+        if (!ok) continue;
+        if (marine_code_.size() >= kMarineCodeCap &&
+            !marine_code_.count(MarineKey{region, category}))
+          continue;  // bound a corrupt/huge state file
+        marine_code_[MarineKey{region, category}] = code;
         if (code >= 20 && code <= 23)
-          marine_level_[region] = code - 19;
+          marine_level_[MarineKey{region, 20}] = code - 19;
+        ++n;
+      } else if (f[0] == "T" && f.size() == 3) {
+        int64_t sec = 0;
+        std::string title = dcr::stateUnescape(f[2]);
+        if (!parse_state_int(f[1], 0, 4102444800LL, sec) ||
+            title.empty() || title.size() > 200)
+          continue;  // corrupt title record: skip, boot anyway
+        last_marine_title_ = title;
+        last_marine_title_sec_ = sec;
         ++n;
       } else if (f[0] == "W" && f.size() == 3) {
         weather_level_[dcr::stateUnescape(f[1])] =
@@ -1017,9 +1138,10 @@ class Pipeline {
   // deadline bounds the delay at 120 s.  A frame with a
   // different announcement title flushes the held batch
   // first, so a newer announcement never merges into or
-  // hides behind the older one.  A region changing again
-  // inside the window replaces its buffered entry (latest
-  // content wins); an unchanged repeat is filtered before
+  // hides behind the older one.  A (region, category)
+  // changing again inside the window replaces its buffered
+  // entry (latest content wins); other kinds of the same
+  // region stay.  An unchanged repeat is filtered before
   // buffering by the pending-code check in the Dc14 branch.
   // State (marine_code_/marine_level_) is applied only when
   // the batch actually queues, so a reboot inside the window
@@ -1030,7 +1152,12 @@ class Pipeline {
   // the send queue, so internal heap is not regressed.
   struct MarinePendingGroup {
     std::string prefix;
-    std::vector<std::pair<int64_t, std::string>> areas;  // region, area
+    struct Area {
+      int64_t region;
+      int category;  // marine_category(code); 0 = lifted
+      std::string area;
+    };
+    std::vector<Area> areas;
   };
   struct MarinePending {
     bool active = false;
@@ -1042,26 +1169,56 @@ class Pipeline {
     std::vector<std::string> individual_lines;
   };
   MarinePending marine_pending_;
-  std::map<int64_t, int> marine_pending_code_;
+  std::map<MarineKey, int> marine_pending_code_;
+  // One announcement is a few frames of at most ~10 areas;
+  // 256 areas is far above that and still a small buffer.
+  static constexpr size_t kMarinePendingAreaCap = 256;
+  // Sent-state bound: real marine areas x kinds is well under
+  // this; the cap only stops a malformed stream from growing
+  // the map without limit.  Lines still send when unrecorded.
+  static constexpr size_t kMarineCodeCap = 4096;
+  size_t marine_pending_areas() const {
+    size_t n = marine_pending_.individual_lines.size();
+    for (const auto& g : marine_pending_.groups) n += g.areas.size();
+    return n;
+  }
+  void marine_record(const MarineKey& key, int code) {
+    if (marine_code_.size() >= kMarineCodeCap &&
+        !marine_code_.count(key))
+      return;
+    marine_code_[key] = code;
+  }
 
   int buffer_marine(std::vector<jpeq_lite::Spec>& specs,
                     int priority, int64_t nowEpochSec) {
-    // Title of this frame decides the batch identity.
+    // Title of this frame decides the batch identity.  The
+    // rendered lines of the title spec are kept and reused in
+    // the loop below instead of rendering it twice
+    // (allocation churn in the aggregation path).
     std::string title;
     bool is_test = false;
-    for (auto& spec : specs) {
-      auto lines = renderer_.render(spec);
+    size_t title_spec = specs.size();
+    std::vector<std::string> title_lines;
+    for (size_t i = 0; i < specs.size(); ++i) {
+      auto lines = renderer_.render(specs[i]);
       if (lines.size() >= 2) {
         title = lines[0] + " [DCR]";
-        is_test = jpeq_lite::Renderer::is_test(spec);
+        is_test = jpeq_lite::Renderer::is_test(specs[i]);
+        title_spec = i;
+        title_lines = std::move(lines);
         break;
       }
     }
     if (marine_pending_.active &&
         (title != marine_pending_.title ||
-         nowEpochSec >= marine_pending_.deadline_sec)) {
-      // Different announcement, or the held batch is already
-      // due: send the held batch before starting a new one.
+         nowEpochSec >= marine_pending_.deadline_sec ||
+         marine_pending_areas() >= kMarinePendingAreaCap)) {
+      // Different announcement, the held batch is already due,
+      // or the buffer reached its area cap: send the held
+      // batch before starting a new one.  The cap bounds the
+      // aggregation buffer's allocations no matter how many
+      // distinct areas arrive inside one window; the title
+      // suppression keeps the continuation title-free.
       flush_marine(nowEpochSec, true);
     }
     if (!marine_pending_.active) {
@@ -1073,8 +1230,10 @@ class Pipeline {
       marine_pending_.deadline_sec = nowEpochSec + 120;
     }
     int buffered = 0;
-    for (auto& spec : specs) {
-      auto lines = renderer_.render(spec);
+    for (size_t si = 0; si < specs.size(); ++si) {
+      auto& spec = specs[si];
+      auto lines = si == title_spec ? title_lines
+                                    : renderer_.render(spec);
       if (!spec.region || !spec.warning || lines.size() < 2) {
         for (auto& l : lines)
           marine_pending_.individual_lines.push_back(l);
@@ -1090,7 +1249,8 @@ class Pipeline {
       // level; grouping is by the tagged prefix, so upgrades
       // and plain reports never merge into one line.
       if (level > 0) {
-        auto prev_level = marine_level_.find(*spec.region);
+        auto prev_level =
+            marine_level_.find(MarineKey{*spec.region, 20});
         if (prev_level != marine_level_.end() &&
             prev_level->second != level) {
           const char* tag = level > prev_level->second
@@ -1108,29 +1268,50 @@ class Pipeline {
       std::string area = sep == std::string::npos
                              ? std::string()
                              : content.substr(sep + 2);
-      // Latest content per region wins inside the window:
-      // drop any earlier buffered entry for this region.
+      // Latest content per (region, category) wins inside the
+      // window: drop the earlier buffered entry of the same
+      // category only, so wind + fog + icing for one region
+      // coexist in the batch (2026-12-24 fix).  A lift drops
+      // every buffered entry of the region.
+      const int category = marine_category(code);
       for (auto& g : marine_pending_.groups) {
         auto& a = g.areas;
         a.erase(std::remove_if(a.begin(), a.end(),
                                [&](const auto& e) {
-                                 return e.first == *spec.region;
+                                 return e.region == *spec.region &&
+                                        (code == 0 ||
+                                         e.category == category);
                                }),
                 a.end());
       }
-      MarinePendingGroup* g = nullptr;
-      for (auto& cand : marine_pending_.groups)
-        if (cand.prefix == prefix) { g = &cand; break; }
-      if (!g) {
-        marine_pending_.groups.push_back({prefix, {}});
-        g = &marine_pending_.groups.back();
+      if (code == 0) {
+        for (auto it = marine_pending_code_.lower_bound(
+                 MarineKey{*spec.region, 0});
+             it != marine_pending_code_.end() &&
+             it->first.first == *spec.region;) {
+          it = marine_pending_code_.erase(it);
+        }
       }
+      // Index, not a pointer into groups: a later push_back
+      // may reallocate the vector (2026-12-24 panic audit).
+      size_t gi = marine_pending_.groups.size();
+      for (size_t i = 0; i < marine_pending_.groups.size(); ++i)
+        if (marine_pending_.groups[i].prefix == prefix) {
+          gi = i;
+          break;
+        }
+      if (gi == marine_pending_.groups.size()) {
+        marine_pending_.groups.push_back({prefix, {}});
+        gi = marine_pending_.groups.size() - 1;
+      }
+      auto& group_areas = marine_pending_.groups[gi].areas;
       bool dup_area = false;
-      for (const auto& e : g->areas)
-        if (e.second == area) dup_area = true;
+      for (const auto& e : group_areas)
+        if (e.area == area) dup_area = true;
       if (!area.empty() && !dup_area)
-        g->areas.push_back({*spec.region, area});
-      marine_pending_code_[*spec.region] = code;
+        group_areas.push_back({*spec.region, category, area});
+      marine_pending_code_[MarineKey{*spec.region, category}] =
+          code;
       ++buffered;
     }
     return buffered;
@@ -1162,10 +1343,10 @@ class Pipeline {
       std::string line = g.prefix + ": ";
       bool first_area = true;
       for (const auto& e : g.areas) {
-        std::string add = first_area ? e.second : " | " + e.second;
+        std::string add = first_area ? e.area : " | " + e.area;
         if (!first_area && line.size() + add.size() > 200) {
           lines.push_back(line);
-          line = g.prefix + ": " + e.second;
+          line = g.prefix + ": " + e.area;
         } else {
           line += add;
         }
@@ -1196,16 +1377,23 @@ class Pipeline {
       last_marine_title_ = marine_pending_.title;
       last_marine_title_sec_ = nowEpochSec;
     }
-    for (const auto& [region, code] : marine_pending_code_) {
+    // Pending entries are ordered by (region, category), so a
+    // lift (category 0) applies before a same-window re-issue
+    // of the same region.  A non-wind kind never erases the
+    // wind level, and vice versa (2026-12-24 fix).
+    for (const auto& [key, code] : marine_pending_code_) {
       if (code == 0) {
-        marine_level_.erase(region);
-        marine_code_.erase(region);
+        for (auto it = marine_code_.lower_bound(
+                 MarineKey{key.first, 0});
+             it != marine_code_.end() &&
+             it->first.first == key.first;) {
+          it = marine_code_.erase(it);
+        }
+        marine_level_.erase(MarineKey{key.first, 20});
       } else {
-        marine_code_[region] = code;
+        marine_record(key, code);
         if (code >= 20 && code <= 23)
-          marine_level_[region] = code - 19;
-        else
-          marine_level_.erase(region);
+          marine_level_[MarineKey{key.first, 20}] = code - 19;
       }
     }
     marine_pending_ = MarinePending{};
@@ -1232,7 +1420,10 @@ class Pipeline {
       int level = (*spec.warning >= 20 && *spec.warning <= 23)
                       ? static_cast<int>(*spec.warning - 19)
                       : 0;
-      auto it = marine_level_.find(*spec.region);
+      // Same (region, category) key as the satellite path, so
+      // this path and the satellite path never erase each
+      // other's kinds for the same region (2026-12-24 fix).
+      auto it = marine_level_.find(MarineKey{*spec.region, 20});
       if (level > 0) {
         if (it != marine_level_.end() && it->second != level) {
           const char* tag = level > it->second ? "<U/G Lv."
@@ -1241,15 +1432,23 @@ class Pipeline {
           if (pos != std::string::npos)
             lines[1].replace(pos, 4, tag);
         }
-        marine_level_[*spec.region] = level;
-        marine_code_[*spec.region] =
-            static_cast<int>(*spec.warning);
+        marine_level_[MarineKey{*spec.region, 20}] = level;
+        marine_record(MarineKey{*spec.region, 20},
+                      static_cast<int>(*spec.warning));
       } else if (*spec.warning == 0) {
-        marine_level_.erase(*spec.region);
-        marine_code_.erase(*spec.region);
+        for (auto e = marine_code_.lower_bound(
+                 MarineKey{*spec.region, 0});
+             e != marine_code_.end() &&
+             e->first.first == *spec.region;) {
+          e = marine_code_.erase(e);
+        }
+        marine_level_.erase(MarineKey{*spec.region, 20});
       } else {
-        marine_code_[*spec.region] =
-            static_cast<int>(*spec.warning);
+        marine_record(
+            MarineKey{*spec.region,
+                      marine_category(
+                          static_cast<int>(*spec.warning))},
+            static_cast<int>(*spec.warning));
       }
     }
     // Weather U/G, D/G, lifted (2026-12-17, YNGMT): compare
@@ -1442,12 +1641,14 @@ class Pipeline {
   std::string last_eew_summary_;
   std::vector<std::string> last_lines_;
   std::vector<std::string> last_unknown_lines_;
-  // Marine wind level per region, for <U/G Lv.n>/<D/G Lv.n>
-  // (2026-12-17, YNGMT: follow JPEQ weather syntax, lifted too).
-  std::map<int64_t, int> marine_level_;
-  // Marine warning code per region (incl. fog/icing/swell),
-  // persisted so unchanged warnings stay DUP across reboot.
-  std::map<int64_t, int> marine_code_;
+  // Marine wind level per (region, wind category), for
+  // <U/G Lv.n>/<D/G Lv.n> (2026-12-17, YNGMT: follow JPEQ
+  // weather syntax, lifted too).  Only wind entries live here.
+  std::map<MarineKey, int> marine_level_;
+  // Marine warning code per (region, category) (wind, fog,
+  // icing, swell each their own entry), persisted so unchanged
+  // warnings stay DUP across reboot.
+  std::map<MarineKey, int> marine_code_;
   std::string last_marine_title_;
   int64_t last_marine_title_sec_ = 0;
   uint32_t state_version_ = 0;

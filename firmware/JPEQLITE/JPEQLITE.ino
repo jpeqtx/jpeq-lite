@@ -80,6 +80,7 @@
 #include <sys/time.h>
 #include <time.h>
 #include <cstdarg>
+#include <new>  // std::bad_alloc containment (marine audit)
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
@@ -261,12 +262,14 @@
 #define JPEQLITE_FW_MINOR 2
 #endif
 #ifndef JPEQLITE_FW_PATCH
+// 17: marine sent-state keyed by region+kind; title record
+// persisted across reboot (2026-12-24).
 // 16: marine warnings aggregate 120 s by kind (2026-12-24).
 // 15, not 14: 0.2.14 was already used by a dictionary-only OTA
 // manifest (2026-12-22), and the manifest version space is
 // shared, so the firmware patch skips it to avoid any
 // already-applied comparison swallowing this build.
-#define JPEQLITE_FW_PATCH 16
+#define JPEQLITE_FW_PATCH 17
 #endif
 #define JPEQLITE_STR2(x) #x
 #define JPEQLITE_STR(x) JPEQLITE_STR2(x)
@@ -394,6 +397,46 @@ static bool discord_post_once(DiscordSession& session,
 struct FetchHostState;  // fetch backoff state, defined below
 struct RxRaw;  // relay_on_rx prototype is generated up here
 struct TxHeld;  // testall_abort prototype is generated up here
+struct PipelineQueueStats;  // defined below
+// (Defined here, after the Arduino prototype insertion
+// point above.)  Pipeline state (queue, dedup/arbiter, marine aggregation) is
+// only touched under g_pipeline_mutex (2026-12-24 panic audit:
+// buffer_marine/flush_marine/marine_dm_entries/serialize and
+// every offer/pop already were; the queue-size reads below in
+// health/log/serial paths were not).  Callers must not already
+// hold the mutex (it is not recursive).
+static size_t pipeline_queue_size() {
+  if (!g_pipeline) return 0;
+  if (!g_pipeline_mutex) return g_pipeline->queue_size();
+  size_t n = 0;
+  if (xSemaphoreTake(g_pipeline_mutex, pdMS_TO_TICKS(100)) ==
+      pdTRUE) {
+    n = g_pipeline->queue_size();
+    xSemaphoreGive(g_pipeline_mutex);
+  }
+  return n;
+}
+struct PipelineQueueStats {
+  size_t size = 0, capacity = 0, dropped = 0, urgent_overflow = 0;
+  size_t high_water = 0, text_bytes = 0;
+};
+static PipelineQueueStats pipeline_queue_stats() {
+  PipelineQueueStats st;
+  if (!g_pipeline) return st;
+  if (g_pipeline_mutex &&
+      xSemaphoreTake(g_pipeline_mutex, pdMS_TO_TICKS(100)) !=
+          pdTRUE)
+    return st;
+  st.size = g_pipeline->queue_size();
+  st.capacity = g_pipeline->queue_capacity();
+  st.dropped = g_pipeline->queue_dropped();
+  st.urgent_overflow = g_pipeline->queue_urgent_overflow();
+  st.high_water = g_pipeline->queue_high_water();
+  // Iterates queued items: only safe under the mutex.
+  st.text_bytes = g_pipeline->queue_text_bytes();
+  if (g_pipeline_mutex) xSemaphoreGive(g_pipeline_mutex);
+  return st;
+}
 static void* g_tls_reserve = nullptr;
 static size_t g_tls_reserve_size = 0;
 static void tls_reserve_acquire() {
@@ -2527,7 +2570,12 @@ static void tx_task(void*) {
     // Drain the pipeline queue into the held set (bounded).  This is
     // what lets a queued EEW preempt pacing: it is seen within one
     // pacing slice, not after the normal tail expires.
-    size_t queue_now = g_pipeline->queue_size();
+    size_t queue_now = last_queue_size;
+    if (xSemaphoreTake(g_pipeline_mutex, pdMS_TO_TICKS(100)) ==
+        pdTRUE) {
+      queue_now = g_pipeline->queue_size();
+      xSemaphoreGive(g_pipeline_mutex);
+    }
     bool queue_grew = queue_now > last_queue_size;
     while (held.size() < 64 || queue_grew) {
       queue_grew = false;  // one extra pop per growth check
@@ -2551,7 +2599,11 @@ static void tx_task(void*) {
       }
       held.push_back(std::move(h));
     }
-    last_queue_size = g_pipeline->queue_size();
+    if (xSemaphoreTake(g_pipeline_mutex, pdMS_TO_TICKS(100)) ==
+        pdTRUE) {
+      last_queue_size = g_pipeline->queue_size();
+      xSemaphoreGive(g_pipeline_mutex);
+    }
     g_held_chunks = held.size();
     bool urgent_held = false;
     for (const auto& h : held)
@@ -3670,8 +3722,20 @@ static void offer_frame_locked(const SatLine& item) {
   jpeq_lite_integration::OfferResult result;
   uint32_t tg_id = 0;
   if (xSemaphoreTake(g_pipeline_mutex, portMAX_DELAY) == pdTRUE) {
-    result = g_pipeline->offer_satellite_frame(frame, now_epoch_sec());
-    tg_id = g_pipeline->last_tg_id();
+    try {
+      result = g_pipeline->offer_satellite_frame(frame,
+                                                 now_epoch_sec());
+      tg_id = g_pipeline->last_tg_id();
+    } catch (const std::bad_alloc&) {
+      // Allocation failure must not escape the task (uncaught
+      // bad_alloc aborts) nor leave the mutex held.  Partial
+      // aggregation state is left as-is: a repeat frame
+      // replaces/adds its entries, and unflushed state was
+      // never marked sent (2026-12-24 panic audit).
+      xSemaphoreGive(g_pipeline_mutex);
+      Serial.println("[sat] offer dropped: allocation failure");
+      return;
+    }
     xSemaphoreGive(g_pipeline_mutex);
   } else {
     return;
@@ -3824,14 +3888,28 @@ static void router_task(void*) {
     if (g_pipeline &&
         xSemaphoreTake(g_pipeline_mutex, pdMS_TO_TICKS(100)) ==
             pdTRUE) {
-      int queued = g_pipeline->flush_marine(now_epoch_sec());
+      int queued = 0;
       std::vector<std::string> lines;
-      if (queued > 0) lines = g_pipeline->last_lines();
+      try {
+        queued = g_pipeline->flush_marine(now_epoch_sec());
+        if (queued > 0) lines = g_pipeline->last_lines();
+      } catch (const std::bad_alloc&) {
+        // As in offer_frame_locked: keep the task and the
+        // mutex alive; the held batch stays pending and the
+        // next tick retries (queue dedup covers any chunks
+        // that did enter before the failure).
+        queued = 0;
+        Serial.println("[marine] flush deferred: allocation "
+                       "failure");
+      }
       xSemaphoreGive(g_pipeline_mutex);
       if (queued > 0) {
         persist_logf(LogLvl::kInfo,
-                     "[marine] aggregated batch queued lines=%lu %s",
+                     "[marine] aggregated batch queued lines=%lu "
+                     "router_stack_hwm=%lu %s",
                      (unsigned long)lines.size(),
+                     (unsigned long)uxTaskGetStackHighWaterMark(
+                         nullptr),
                      lines.empty() ? "" : lines[0].c_str());
       }
     }
@@ -7884,7 +7962,7 @@ static void display_task(void*) {
                     (unsigned long)g_send.mqtt_drop,
                     (unsigned long)g_send.discord_ok,
                     (unsigned long)g_send.discord_drop,
-                    (unsigned long)(g_pipeline ? g_pipeline->queue_size() +
+                    (unsigned long)(g_pipeline ? pipeline_queue_size() +
                                                       g_held_chunks : 0));
       if (first || std::strcmp(footer, prev_footer) != 0) {
         if (g_tft.draw_region(0, 222, kWidth, 18, bg,
@@ -7988,7 +8066,7 @@ static uint32_t quiet_blockers_now() {
   jpeqlite::QuietInputs in;
   in.eew_active = g_eew_active;
   in.tx_queue_depth =
-      (g_pipeline ? static_cast<uint32_t>(g_pipeline->queue_size())
+      (g_pipeline ? static_cast<uint32_t>(pipeline_queue_size())
                   : 0) +
       g_held_chunks;
   // g_last_tx_ms == 0 means no TX yet this boot: not "recent TX".
@@ -8714,7 +8792,7 @@ static void housekeep() {
     persist_logf(ok ? LogLvl::kInfo : LogLvl::kError, "[dict] %s",
                  reply.c_str());
   } else if (request == 4 || request == 5) {
-    size_t queue = g_pipeline ? g_pipeline->queue_size() : 0;
+    size_t queue = g_pipeline ? pipeline_queue_size() : 0;
     if (queue > 0 && request == 4) {
       Serial.printf("DICTERR reboot_busy queue=%lu (dict reboot "
                     "force overrides)\n", (unsigned long)queue);
@@ -9271,7 +9349,7 @@ static void txstat_dump() {
       (unsigned long)g_send.discord_drop,
       (unsigned long)g_send.cad_busy_events,
       (unsigned long)g_send.cad_cap_events,
-      (unsigned long)(g_pipeline ? g_pipeline->queue_size() : 0),
+      (unsigned long)(g_pipeline ? pipeline_queue_size() : 0),
       (unsigned long)g_held_chunks, (unsigned)ESP.getFreeHeap(),
       (unsigned)ESP.getFreePsram());
   Serial.printf(
@@ -9487,7 +9565,7 @@ static void testall_build_task(void* arg) {
     Serial.printf("[testall] queued patterns=%lu chunks=%d queue=%lu"
                   " heap=%u psram_free=%u stack_hwm=%lu\n",
                   (unsigned long)patterns.size(), total,
-                  (unsigned long)g_pipeline->queue_size(),
+                  (unsigned long)pipeline_queue_size(),
                   (unsigned)ESP.getFreeHeap(),
                   (unsigned)ESP.getFreePsram(),
                   (unsigned long)uxTaskGetStackHighWaterMark(nullptr));
@@ -9620,24 +9698,25 @@ static void serial_command(const char* line) {
       res = g_pipeline->offer_test_chunks(n, prio, now_epoch_sec());
       xSemaphoreGive(g_pipeline_mutex);
     }
+    PipelineQueueStats qst = pipeline_queue_stats();
     Serial.printf(
         "[qtest] n=%d prio=%d queued=%d dropped=%d queue=%lu "
         "cap=%lu qdrop_total=%lu urgent_overflow=%lu hw=%lu "
         "text_bytes=%lu heap=%u heap_max=%u psram_free=%u\n",
         n, prio, res.first, res.second,
-        (unsigned long)g_pipeline->queue_size(),
-        (unsigned long)g_pipeline->queue_capacity(),
-        (unsigned long)g_pipeline->queue_dropped(),
-        (unsigned long)g_pipeline->queue_urgent_overflow(),
-        (unsigned long)g_pipeline->queue_high_water(),
-        (unsigned long)g_pipeline->queue_text_bytes(),
+        (unsigned long)qst.size,
+        (unsigned long)qst.capacity,
+        (unsigned long)qst.dropped,
+        (unsigned long)qst.urgent_overflow,
+        (unsigned long)qst.high_water,
+        (unsigned long)qst.text_bytes,
         (unsigned)ESP.getFreeHeap(),
         (unsigned)ESP.getMaxAllocHeap(),
         (unsigned)ESP.getFreePsram());
     persist_logf(LogLvl::kInfo,
                  "[qtest] n=%d queued=%d dropped=%d queue=%lu", n,
                  res.first, res.second,
-                 (unsigned long)g_pipeline->queue_size());
+                 (unsigned long)pipeline_queue_size());
   } else if (std::strcmp(line, "qclear") == 0) {
     if (g_testall_active) g_testall_stop_requested = true;
     if (xSemaphoreTake(g_pipeline_mutex, portMAX_DELAY) == pdTRUE) {
@@ -9645,10 +9724,11 @@ static void serial_command(const char* line) {
       xSemaphoreGive(g_pipeline_mutex);
     }
     Serial.printf("[qclear] queue=%lu heap=%u psram_free=%u\n",
-                  (unsigned long)g_pipeline->queue_size(),
+                  (unsigned long)pipeline_queue_size(),
                   (unsigned)ESP.getFreeHeap(),
                   (unsigned)ESP.getFreePsram());
   } else if (std::strcmp(line, "heapstat") == 0) {
+    PipelineQueueStats qst = pipeline_queue_stats();
     Serial.printf(
         "HEAPSTAT free=%u max_alloc=%u min_free=%u psram_free=%u "
         "psram_max_alloc=%u queue=%lu cap=%lu qdrop=%lu hw=%lu "
@@ -9659,11 +9739,11 @@ static void serial_command(const char* line) {
         (unsigned)ESP.getFreePsram(),
         (unsigned)heap_caps_get_largest_free_block(
             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT),
-        (unsigned long)g_pipeline->queue_size(),
-        (unsigned long)g_pipeline->queue_capacity(),
-        (unsigned long)g_pipeline->queue_dropped(),
-        (unsigned long)g_pipeline->queue_high_water(),
-        (unsigned long)g_pipeline->queue_text_bytes());
+        (unsigned long)qst.size,
+        (unsigned long)qst.capacity,
+        (unsigned long)qst.dropped,
+        (unsigned long)qst.high_water,
+        (unsigned long)qst.text_bytes);
   } else if (std::strcmp(line, "shot") == 0) {
 #if JPEQLITE_TFT_DISPLAY
     g_shot_requested = true;  // display task dumps when EEW idle
@@ -9689,7 +9769,7 @@ static void serial_command(const char* line) {
         (unsigned long)g_net_rx_frames,
         (unsigned long)g_net_fetch_ok,
         (unsigned long)g_net_fetch_ng,
-        (unsigned long)(g_pipeline ? g_pipeline->queue_size() : 0),
+        (unsigned long)(g_pipeline ? pipeline_queue_size() : 0),
         (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getFreePsram());
     Serial.printf("NETSTAT heap_max_alloc=%u reserve=%u "
                   "sessions_open=%d wifi_rssi=%d ip=%s\n",
