@@ -20,9 +20,10 @@ enum class SendKind { kJalert, kUrgent, kNormal, kMemorial, kDm };
 struct SendItem {
   int priority = 7;
   SendKind kind = SendKind::kNormal;
-  // Interrupt (pacing preemption) is allowed ONLY for EEW,
-  // J-ALERT and L-ALERT (2026-12-17, YNGMT).  Normal items are
-  // ordered by priority rank below (tsunami before EQ before
+  // Interrupt (pacing preemption) is allowed for J-ALERT,
+  // L-ALERT, EEW and tsunami (tsunami added 2026-12-25 so a
+  // tsunami report never waits out a normal tail or a relay).
+  // Normal items are ordered by priority rank below (EQ before
   // weather/marine ...), FIFO within one rank; they never
   // preempt pacing.
   bool interrupt = false;
@@ -66,7 +67,7 @@ struct SendItem {
 // within one rank):
 //   1 J-ALERT / L-ALERT   (interrupt)
 //   2 EEW                 (interrupt)
-//   3 tsunami
+//   3 tsunami             (interrupt)
 //   4 earthquake report
 //   5 weather / marine
 //   6 typhoon / flood / volcano
@@ -75,7 +76,7 @@ struct SendItem {
 namespace priority {
 inline constexpr int kJalert = 1;
 inline constexpr int kEew = 2;
-inline constexpr int kUrgent = kEew;  // EEW only now
+inline constexpr int kUrgent = kEew;  // kind threshold (EEW)
 inline constexpr int kTsunami = 3;
 inline constexpr int kNormalEq = 4;
 inline constexpr int kNormalWeather = 5;
@@ -162,8 +163,8 @@ class PrioritySendQueue {
   };
   static bool lowerPrecedence(const Entry& a, const Entry& b) {
     // For std::*_heap: "largest" under this ordering pops first.
-    // Interrupt (J/L rank 1, EEW rank 2) first, then normal
-    // items by rank, FIFO within one rank.
+    // Interrupt (J/L rank 1, EEW rank 2, tsunami rank 3) first,
+    // then normal items by rank, FIFO within one rank.
     if (a.item.interrupt != b.item.interrupt)
       return !a.item.interrupt;
     if (a.priority != b.priority) return a.priority > b.priority;

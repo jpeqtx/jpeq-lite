@@ -313,6 +313,58 @@ static void test_alive_watch() {
   CHECK(w.stale_name(180002) == nullptr);
 }
 
+static void test_sat_queue_full_policy() {
+  using namespace jpeqlite_sat;
+  CHECK(kSatUrgentQueueDepth == 24);
+  CHECK(kSatNormalQueueDepth == 16);
+  CHECK(kSatLineBytes == 176);
+  CHECK((kSatUrgentQueueDepth - 8) * kSatLineBytes == 2816);
+  CHECK(sat_queue_action(true, false, false, false) ==
+        SatQueueAction::kUrgentQueue);
+  CHECK(sat_queue_action(true, false, true, true) ==
+        SatQueueAction::kUrgentQueue);
+  CHECK(sat_queue_action(false, false, false, false) ==
+        SatQueueAction::kNormalQueue);
+  CHECK(sat_queue_action(true, true, false, false) ==
+        SatQueueAction::kOverflowToNormal);
+  // Both full but a normal frame can be sacrificed: urgent wins.
+  CHECK(sat_queue_action(true, true, true, true) ==
+        SatQueueAction::kEvictNormalOverflow);
+  // Nothing but urgent frames anywhere: oldest urgent goes.
+  CHECK(sat_queue_action(true, true, true, false) ==
+        SatQueueAction::kEvictOldestUrgent);
+  // Normal frame at a full normal queue drops, urgent or not
+  // in the other queue.
+  CHECK(sat_queue_action(false, false, true, true) ==
+        SatQueueAction::kDropIncomingNormal);
+  CHECK(sat_queue_action(false, true, true, false) ==
+        SatQueueAction::kDropIncomingNormal);
+  // Burst simulation in the sketch's queue shape: fill urgent
+  // (24) and normal (16 normal), then 20 more urgent frames.
+  // Each evicts one normal frame until none remain, then the
+  // oldest urgent; no incoming urgent frame is dropped.
+  int urgent_q = kSatUrgentQueueDepth;
+  int normal_q = kSatNormalQueueDepth;
+  int normal_in_normal = kSatNormalQueueDepth;
+  int evicted_normal = 0, evicted_urgent = 0, kept_urgent = 0;
+  for (int i = 0; i < 20; ++i) {
+    SatQueueAction a = sat_queue_action(
+        true, urgent_q >= kSatUrgentQueueDepth,
+        normal_q >= kSatNormalQueueDepth, normal_in_normal > 0);
+    if (a == SatQueueAction::kEvictNormalOverflow) {
+      ++evicted_normal;
+      --normal_in_normal;
+      ++kept_urgent;
+    } else if (a == SatQueueAction::kEvictOldestUrgent) {
+      ++evicted_urgent;
+      ++kept_urgent;
+    }
+  }
+  CHECK(evicted_normal == 16);
+  CHECK(evicted_urgent == 4);
+  CHECK(kept_urgent == 20);
+}
+
 int main() {
   test_assembler();
   test_watch();
@@ -321,6 +373,7 @@ int main() {
   test_raw_frame_log_gate();
   test_mixed_line_rescue();
   test_alive_watch();
+  test_sat_queue_full_policy();
   std::printf("sat_watch_test: %d checks, %d failures\n", g_checks,
               g_failures);
   return g_failures ? 1 : 0;

@@ -349,7 +349,18 @@ int main(int argc, char** argv) {
                       "{\"name\":\"北海道太平洋沿岸中部\","
                       "\"grade\":\"Warning\"}]}",
                       kT0, std::nullopt) == OfferResult::kQueued);
-    drain(pipe);
+    // Network tsunami (dc 5/6): interrupt pacing, priority 3,
+    // kind stays normal (tail/radio form unchanged).
+    {
+      int seen = 0;
+      while (auto item = pipe.pop()) {
+        ++seen;
+        CHECK(item->interrupt);
+        CHECK(item->priority == priority::kTsunami);
+        CHECK(item->kind == SendKind::kNormal);
+      }
+      CHECK(seen > 0);
+    }
     // Satellite subset (dw3=Warning, region 100 only): suppressed.
     CHECK(pipe.offer_satellite_frame(tsunami_frame(3, {100}, 0, 1, kT0 + 60),
                                      kT0 + 60) ==
@@ -357,7 +368,17 @@ int main(int argc, char** argv) {
     // Satellite upgrade dw4 (Major) for region 100: sends.
     CHECK(pipe.offer_satellite_frame(tsunami_frame(4, {100}, 0, 2, kT0 + 300),
                                      kT0 + 300) == OfferResult::kQueued);
-    drain(pipe);
+    // Satellite Dc5 tsunami: same interrupt/priority/kind form.
+    {
+      int seen = 0;
+      while (auto item = pipe.pop()) {
+        ++seen;
+        CHECK(item->interrupt);
+        CHECK(item->priority == priority::kTsunami);
+        CHECK(item->kind == SendKind::kNormal);
+      }
+      CHECK(seen > 0);
+    }
     // Caller wiring: satellite-side changes are noted into the
     // network tracker so its previous-grade state stays truthful.
     tracker.noteExternal("北海道太平洋沿岸東部", "MajorWarning", 100);

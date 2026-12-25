@@ -435,8 +435,10 @@ inline uint32_t httpRetryBackoffMs(int attempt) {
 // two EEW WebSockets (P2PQuake + Wolfx) are held simultaneously
 // (2026-12-17, Python parity), so a fetch handshake is the third
 // TLS context; whether three contexts fit is heap-state
-// dependent, and the Wolfx yield below is the measured-budget
-// fallback when one does not.  Before a TLS fetch to
+// dependent.  When one does not fit, the fetch job itself fails
+// into its host backoff (2026-12-25: the EEW routes are never
+// dropped for a non-EEW handshake; see tlsOomDisposition below).
+// Before a TLS fetch to
 // `target_host`, every open session for a different host is
 // closed; the target host's own session is left alone (reused, or
 // closed by HttpSession::get itself before a fresh handshake).
@@ -563,32 +565,44 @@ class FetchLogGate {
 // (eventId:serial, the same JMA event id on both routes) drops
 // the second copy.  That makes every other TLS handshake
 // (fetch, Discord, OTA) the third context next to the two
-// WebSockets.  The 2026-12-13 measurement (third handshake
-// failing PSA -141 at 81 KiB free / 30 KiB max block) predates
-// the handshake reserve top-up and the one-fetch-host rule, so
-// three contexts are attempted; but a -141 with both sockets up
-// is taken as proof the current heap state cannot hold three,
-// and Wolfx -- the redundant route, never P2PQuake -- yields
-// for a cooldown, restoring the proven two-context budget
-// (P2PQuake + one fetch) until the cooldown expires and
-// simultaneous hold is retried.  While P2PQuake is down Wolfx
-// is the only EEW route and never yields.
-inline constexpr uint32_t kWolfxYieldCooldownMs = 30u * 60u * 1000u;
+// WebSockets.
+//
+// Until 0.2.17 a third-context PSA -141 made Wolfx disconnect
+// for 30 minutes.  That traded the only forecast-form EEW route
+// for a non-EEW job and missed real EEWs (2026-12-22 Kumamoto,
+// 2026-12-24 Nanyo).  Python has no yield: its EEW sockets live
+// in their own threads and a failed fetch simply fails.  From
+// 0.2.18 the disposition of a -141 is always on the job side:
+// the fetch/Discord/OTA job fails or defers, both EEW sockets
+// stay connected, and Wolfx reconnect is governed only by its
+// own socket state and backoff.  This function deliberately
+// takes no socket-state argument: no combination of EEW-route
+// state can turn a job failure into an EEW-route disconnect.
+enum class TlsOomDisposition {
+  kNotTlsOom,   // some other failure; caller's normal handling
+  kJobDefers,   // TLS heap OOM: this job fails/defers, EEW stays
+};
 
-inline bool wolfxShouldYieldForTlsOom(int tls_error_code, bool p2p_up,
-                                      bool wolfx_up) {
-  return isTlsOomError(tls_error_code) && p2p_up && wolfx_up;
+inline TlsOomDisposition tlsOomDisposition(int tls_error_code) {
+  return isTlsOomError(tls_error_code)
+             ? TlsOomDisposition::kJobDefers
+             : TlsOomDisposition::kNotTlsOom;
 }
 
-// May Wolfx (re)connect now?  Always when P2PQuake is down
-// (sole EEW route) or no yield is in force; during a yield
-// cooldown only once the deadline passes.  Millis-domain,
-// signed-difference compare so the 49.7-day wrap is safe.
-// yield_until_ms == 0 means no yield recorded.
-inline bool wolfxMayConnect(bool p2p_up, uint32_t now_ms,
-                            uint32_t yield_until_ms) {
-  if (!p2p_up || yield_until_ms == 0) return true;
-  return static_cast<int32_t>(now_ms - yield_until_ms) >= 0;
+// Fetch retry decision with the TLS error code: a -141 is never
+// retried into the same heap state.  The logical GET fails at
+// once and the caller puts the host into FetchBackoff, so the
+// next attempt is minutes later, not a 1 s re-handshake that
+// churns the heap the EEW sockets live in.  Other transport
+// failures keep the Python request_with_retry shape.
+inline bool httpShouldRetry(HttpGetError error, int status,
+                            bool truncated, int attempt,
+                            int max_attempts, int tls_error_code) {
+  if (tlsOomDisposition(tls_error_code) ==
+      TlsOomDisposition::kJobDefers)
+    return false;
+  return httpShouldRetry(error, status, truncated, attempt,
+                         max_attempts);
 }
 
 // ------------------------------------------------------- TLS options

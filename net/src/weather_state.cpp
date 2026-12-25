@@ -190,6 +190,31 @@ void WeatherStateTable::seedWithoutSend(
   }
 }
 
+void WeatherStateTable::restoreSentSnapshot(
+    uint32_t areaCode, const std::vector<int>& kindCodes,
+    int64_t savedEpoch) {
+  Area* area = findOrCreate(areaCode);
+  if (!area) return;
+  area->kinds.clear();
+  area->lastSentSnapshot.clear();
+  for (int c : kindCodes) {
+    bool dup = false;
+    for (const auto& k : area->kinds)
+      if (k.code == c) dup = true;
+    if (dup) continue;
+    KindState ks;
+    ks.code = c;
+    ks.issuedEpoch = savedEpoch;
+    ks.lastSeenEpoch = savedEpoch;
+    area->kinds.push_back(ks);
+    if (warningLevelFromCode(c) >= cfg_.minLevel)
+      area->lastSentSnapshot.push_back(ks);
+  }
+  area->hasSnapshot = !area->lastSentSnapshot.empty();
+  area->unsent = false;
+  area->pendingLifted.clear();
+}
+
 std::vector<AreaSendChange> WeatherStateTable::collectSendable(int64_t now) {
   struct Pending { std::size_t idx; int64_t updated; };
   std::vector<Pending> pending;

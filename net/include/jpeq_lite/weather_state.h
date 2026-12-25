@@ -82,8 +82,24 @@ class WeatherStateTable {
   // 120 s startup suppression in _send_all_unsent (TxSystem
   // _STARTUP_SUPPRESS_SEC = 120; note Config.STARTUP_SUPPRESS_SEC = 60 is
   // not the value the send path uses).
+  // From 0.2.18 the sketch calls this only for areas whose sent
+  // snapshot was restored from persistent state; a first boot
+  // with no restored state applies the observation instead, so
+  // warnings already in force are broadcast, not seeded away.
   void seedWithoutSend(const std::vector<AreaObservation>& observations,
                        int64_t nowEpoch);
+
+  // Restore one area's persisted sent snapshot (warning kinds
+  // already broadcast before a restart).  The kinds also become
+  // the area's current kinds, stamped at savedEpoch, so the
+  // first observation after restart diffs against them: an
+  // unchanged warning stays silent, an added kind sends, and a
+  // kind lifted while the unit was down produces a lifted
+  // entry instead of vanishing.  Areas never restored have no
+  // snapshot, so their first observation sends in full.
+  void restoreSentSnapshot(uint32_t areaCode,
+                           const std::vector<int>& kindCodes,
+                           int64_t savedEpoch);
 
   // Warning-only snapshot changes ready to send (Python _send_all_unsent):
   // stale kinds (issued >= staleSec ago) are excluded; an unchanged
@@ -101,6 +117,21 @@ class WeatherStateTable {
       int64_t nowEpoch, int64_t lastWarningSendEpoch);
 
   std::vector<KindState> kindsOf(uint32_t areaCode) const;
+  // Sent snapshot per area (warning kinds already broadcast),
+  // for persistence.  Saving current kinds instead would mark
+  // a change still held for sending as already sent, and a
+  // restart would then never broadcast it.
+  std::vector<std::pair<uint32_t, std::vector<int>>> sentSnapshot()
+      const {
+    std::vector<std::pair<uint32_t, std::vector<int>>> out;
+    for (const auto& a : areas_) {
+      if (!a.hasSnapshot) continue;
+      std::vector<int> codes;
+      for (const auto& k : a.lastSentSnapshot) codes.push_back(k.code);
+      if (!codes.empty()) out.push_back({a.code, codes});
+    }
+    return out;
+  }
   // DM query enumeration: every tracked area with its current kinds.
   std::vector<std::pair<uint32_t, std::vector<KindState>>> allAreas()
       const {

@@ -643,7 +643,12 @@ class Pipeline {
     }
     for (size_t i = 0; i < tagged.size(); ++i) {
       QueueOptions opt;
-      opt.interrupt = (msg.dc == 1);  // EEW only interrupts pacing
+      // EEW and tsunami interrupt pacing (2026-12-25): a tsunami
+      // report must not wait out a normal message's tail, nor be
+      // pushed back by relay/direct jobs (urgent_held in the TX
+      // task follows this flag).  Rank order among interrupts
+      // stays J/L 1 < EEW 2 < tsunami 3.
+      opt.interrupt = (msg.dc == 1 || msg.dc == 5 || msg.dc == 6);
       opt.discord_text = (combine && i == 0) ? combined : "";
       opt.discord_skip = combine && i > 0;
       // URL-line dedup exemptions (PARITY-DETAILS 5.3): weather URL
@@ -1407,9 +1412,13 @@ class Pipeline {
   int render_and_queue(const jpeq_lite::Spec& spec, int priority,
                        int64_t nowEpochSec,
                        bool interrupt = false) {
-    // Interrupt only EEW (Dc1) here; MT44 caller passes true
-    // only for J-ALERT/L-ALERT.  Normal items order by rank.
-    if (spec.dc && *spec.dc == 1) interrupt = true;
+    // Interrupt for EEW (Dc1) and tsunami (Dc5/Dc6, 2026-12-25);
+    // MT44 caller passes true only for J-ALERT/L-ALERT.  The
+    // kind stays normal for tsunami (kind_for_priority), so its
+    // pacing tail and radio form are unchanged; only preemption
+    // and the relay/direct hold follow the interrupt flag.
+    if (spec.dc && (*spec.dc == 1 || *spec.dc == 5 || *spec.dc == 6))
+      interrupt = true;
     auto lines = renderer_.render(spec);
     // Marine U/G, D/G, lifted (2026-12-17): compare with the
     // region's previous wind level; first sighting is plain
@@ -1545,7 +1554,7 @@ class Pipeline {
     bool skip_dedup = false;
     bool discord_skip_dedup = false;
     bool memorial_split = false;
-    bool interrupt = false;  // EEW/J-ALERT/L-ALERT only
+    bool interrupt = false;  // J/L-ALERT, EEW, tsunami
     std::optional<jpeq_lite::SendKind> kind;
     // testall only (see offer_test_pattern).
     bool bypass_dedup = false;

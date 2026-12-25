@@ -9,9 +9,11 @@
 // outright (and, on the Discord path, closes the held fetch
 // sessions first, forcing the next polling cycle to re-handshake
 // too) or succeeds by squeezing out the fetch session.  Waiting
-// a bounded time for a roomier heap state -- a Wolfx yield
-// window, a closed fetch session, a reconnect gap -- costs a
-// non-urgent copy some seconds and saves two handshakes.
+// a bounded time for a roomier heap state -- a closed fetch
+// session, a reconnect gap -- costs a non-urgent copy some
+// seconds and saves two handshakes.  (Since 0.2.18 no TLS
+// failure drops an EEW socket; the wait is for heap room only,
+// never for an EEW route to stand aside.)
 //
 // Hard limits, by design:
 //   * Urgent work never defers (EEW/J-ALERT Discord copies,

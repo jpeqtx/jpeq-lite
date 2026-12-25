@@ -619,6 +619,55 @@ int main() {
     CHECK(!any_blank);  // every printable char draws something
   }
 
+  // Discord/MQTT copy urgency and eviction (0.2.18): priority
+  // 1 J/L-ALERT, 2 EEW, 3 tsunami are urgent; 4+ are not.  An
+  // urgent copy evicts the oldest non-urgent copy, and only an
+  // all-urgent queue loses its oldest urgent copy.
+  CHECK(discord_urgent_for_priority(1));
+  CHECK(discord_urgent_for_priority(2));
+  CHECK(discord_urgent_for_priority(3));
+  CHECK(!discord_urgent_for_priority(4));
+  CHECK(!discord_urgent_for_priority(8));
+  {
+    const int mixed[] = {5, 2, 7, 3};
+    CHECK(evict_index_for_urgent(mixed, 4) == 0);
+    const int urgent_first[] = {1, 2, 6, 3};
+    CHECK(evict_index_for_urgent(urgent_first, 4) == 2);
+    const int all_urgent[] = {3, 1, 2};
+    CHECK(evict_index_for_urgent(all_urgent, 3) == 0);
+    CHECK(evict_index_for_urgent(all_urgent, 0) == -1);
+  }
+  // EEW-active deadline: active inside the 30 s window, inactive
+  // at/after it, inactive when unset, and wrap-safe.
+  CHECK(kEewActiveWindowMs == 30000);
+  CHECK(deadline_active(1000, deadline_from(1000, 30000)));
+  CHECK(deadline_active(30999, deadline_from(1000, 30000)));
+  CHECK(!deadline_active(31000, deadline_from(1000, 30000)));
+  CHECK(!deadline_active(1000, 0));
+  CHECK(deadline_from(0xFFFFFFF0u, 30000) != 0);
+  CHECK(deadline_active(0xFFFFFFF0u,
+                        deadline_from(0xFFFFFFF0u, 30000)));
+  CHECK(!deadline_active(40000,
+                         deadline_from(0xFFFFFFF0u, 30000)));
+  // Tsunami interrupt pacing: a priority-3 interrupt chunk
+  // preempts pacing, but J/L-ALERT (1) and EEW (2) interrupts
+  // still go first; a non-interrupt priority-3 chunk waits.
+  {
+    const HeldChunk held[] = {{5, 1, false}, {3, 2, true}};
+    CHECK(pick_next(held, 2, 1000, 999999) == 1);
+    const HeldChunk order[] = {{3, 1, true}, {2, 2, true},
+                               {1, 3, true}};
+    CHECK(pick_next(order, 3, 1000, 999999) == 2);
+    const HeldChunk order2[] = {{3, 1, true}, {2, 2, true}};
+    CHECK(pick_next(order2, 2, 1000, 999999) == 1);
+    const HeldChunk waiting[] = {{3, 1, false}};
+    CHECK(pick_next(waiting, 1, 1000, 999999) == -1);
+    CHECK(pick_next(waiting, 1, 999999, 999999) == 0);
+  }
+  // Relay/direct hold follows urgent_held, which the sketch
+  // derives from interrupt chunks: tsunami now holds relay too.
+  CHECK(!relay_may_transmit(true));
+  CHECK(relay_may_transmit(false));
   std::printf("send_test: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail == 0 ? 0 : 1;
 }

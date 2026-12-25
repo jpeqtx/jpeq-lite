@@ -272,21 +272,21 @@ int main() {
   {
     auto r = rc::parseJson(
         "{\"ENABLE_RELAY\":false,\"OTA_AUTO_APPLY\":true,"
-        "\"OTA_MANIFEST_URL\":\"http://192.0.2.111:8765/manifest.json\"}");
+        "\"OTA_MANIFEST_URL\":\"http://192.168.10.111:8765/manifest.json\"}");
     CHECK(!r.malformed && r.errors.empty() && r.applied == 3);
     CHECK(!r.config.enable_relay && r.config.ota_auto_apply);
     CHECK(std::string(r.config.ota_manifest_url) ==
-          "http://192.0.2.111:8765/manifest.json");
+          "http://192.168.10.111:8765/manifest.json");
     // Round-trip carries the string key.
     auto r2 = rc::parseJson(rc::toJson(r.config));
     CHECK(!r2.malformed && r2.errors.empty());
     CHECK(rc::equal(r2.config, r.config));
     // Rejected URLs: userinfo, non-http scheme, spaces, fragment.
     for (const char* bad :
-         {"http://user:pass@192.0.2.111/m.json",
-          "ftp://192.0.2.111/m.json",
-          "http://192.0.2.111/m.json#frag",
-          "192.0.2.111/m.json", "http:///m.json"}) {
+         {"http://user:pass@192.168.10.111/m.json",
+          "ftp://192.168.10.111/m.json",
+          "http://192.168.10.111/m.json#frag",
+          "192.168.10.111/m.json", "http:///m.json"}) {
       std::string json = "{\"OTA_MANIFEST_URL\":\"";
       json += bad;
       json += "\"}";

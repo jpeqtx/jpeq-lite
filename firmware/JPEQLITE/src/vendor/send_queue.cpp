@@ -74,8 +74,8 @@ PrioritySendQueue::PushResult PrioritySendQueue::push(SendItem item, double now,
           return a.seq < b.seq;
         });
     if (victim->item.interrupt) {
-      // Every queued chunk is EEW/J-ALERT/L-ALERT class: interrupt
-      // chunks are
+      // Every queued chunk is interrupt class (J/L, EEW,
+      // tsunami): interrupt chunks are
       // never dropped, so the queue grows past the cap instead
       // (PSRAM-backed; counted for the log/stat surface). Python
       // would drop one here; this is a deliberate strengthening.

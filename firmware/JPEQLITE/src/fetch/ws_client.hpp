@@ -51,6 +51,21 @@ enum WsOpcode : uint8_t {
   kWsPong = 0xA,
 };
 
+// Liveness: ping goes out every 30 s on both EEW sockets, so
+// 60 s without any frame (pong and heartbeat included) means a
+// half-open socket, not a quiet route.  Both tasks use this
+// same decision (P2PQuake since the start, Wolfx from 0.2.18:
+// it previously had no silence check and could report itself
+// connected on a dead socket indefinitely).  last_rx_us is
+// stamped at connect time, so a fresh socket never trips it;
+// 0 means never connected and is not silence.
+inline constexpr int64_t kWsSilenceTimeoutUs = 60LL * 1000000LL;
+inline bool wsSilentTooLong(int64_t last_rx_us, int64_t now_us,
+                            int64_t timeout_us =
+                                kWsSilenceTimeoutUs) {
+  return last_rx_us > 0 && now_us - last_rx_us > timeout_us;
+}
+
 inline bool wsIsControlOpcode(uint8_t opcode) { return opcode >= 0x8; }
 inline bool wsIsKnownOpcode(uint8_t opcode) {
   return opcode == kWsContinuation || opcode == kWsText ||

@@ -49,6 +49,47 @@ inline uint8_t sat_frame_urgent_kind(SatFrameRoute route) {
   return 0;
 }
 
+// Queue depths (2026-12-25): the urgent queue grew 8 -> 24.
+// One SatLine is 176 bytes (160 text + 8 stamp + kind + padding),
+// so 16 more slots cost 2,816 bytes of internal RAM plus queue
+// bookkeeping -- accepted against the measured free heap, and
+// the reason the normal queue stays at 16.
+inline constexpr int kSatUrgentQueueDepth = 24;
+inline constexpr int kSatNormalQueueDepth = 16;
+inline constexpr int kSatLineBytes = 176;
+
+// What to do when a satellite frame arrives at full queues.
+// An urgent frame (Dc1 EEW, J/L-ALERT) is never dropped while
+// any normal frame can be sacrificed: it overflows into the
+// normal queue, evicting the oldest normal frame first when
+// that queue is also full.  Only when both queues hold nothing
+// but urgent frames does the oldest urgent frame go, so the
+// newest emergency information is the one kept.  A normal
+// frame at a full normal queue is dropped (the satellite
+// repeats ordinary reports; the drop is logged with its kind).
+enum class SatQueueAction {
+  kUrgentQueue,          // urgent frame, urgent queue has room
+  kNormalQueue,          // normal frame, normal queue has room
+  kOverflowToNormal,     // urgent overflow, normal queue has room
+  kEvictNormalOverflow,  // urgent overflow, evict oldest normal
+  kEvictOldestUrgent,    // both full of urgent: evict oldest urgent
+  kDropIncomingNormal,   // normal frame, normal queue full
+};
+
+inline SatQueueAction sat_queue_action(bool incoming_urgent,
+                                        bool urgent_full,
+                                        bool normal_full,
+                                        bool normal_has_normal) {
+  if (!incoming_urgent)
+    return normal_full ? SatQueueAction::kDropIncomingNormal
+                       : SatQueueAction::kNormalQueue;
+  if (!urgent_full) return SatQueueAction::kUrgentQueue;
+  if (!normal_full) return SatQueueAction::kOverflowToNormal;
+  if (normal_has_normal)
+    return SatQueueAction::kEvictNormalOverflow;
+  return SatQueueAction::kEvictOldestUrgent;
+}
+
 // Raw-frame log gate: log each distinct MT43/MT44 frame once so
 // a telegram can be audited bit-by-bit afterwards (2026-12-20:
 // the Vn=0 / marine code 1024 MT43 frame left no raw record).

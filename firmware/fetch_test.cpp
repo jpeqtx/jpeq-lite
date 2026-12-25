@@ -455,30 +455,31 @@ static void testFetchSessionBudget() {
   CHECK(simulate_sweep({-141, -141, 0, -141, -141, 0}) == 6);
   CHECK(simulate_sweep({-141, -141, -9984, -141, -141}) == 5);
   CHECK(simulate_sweep({0, 0, 0}) == 3);
-  // Simultaneous P2PQuake+Wolfx hold (2026-12-17): a third-context
-  // handshake failing -141 with both EEW sockets up makes Wolfx
-  // yield for the cooldown; any other failure, or either socket
-  // down, never yields (Wolfx is the sole EEW route then).
-  CHECK(wolfxShouldYieldForTlsOom(-141, true, true));
-  CHECK(!wolfxShouldYieldForTlsOom(-141, false, true));
-  CHECK(!wolfxShouldYieldForTlsOom(-141, true, false));
-  CHECK(!wolfxShouldYieldForTlsOom(-141, false, false));
-  CHECK(!wolfxShouldYieldForTlsOom(0, true, true));
-  CHECK(!wolfxShouldYieldForTlsOom(-32512, true, true));
-  CHECK(kWolfxYieldCooldownMs == 30u * 60u * 1000u);
-  // No yield recorded: Wolfx connects regardless of P2PQuake.
-  CHECK(wolfxMayConnect(true, 1000, 0));
-  CHECK(wolfxMayConnect(false, 1000, 0));
-  // Yield in force: blocked while P2PQuake is up, allowed the
-  // moment P2PQuake drops (sole route) and at/after deadline.
-  CHECK(!wolfxMayConnect(true, 1000, 2000));
-  CHECK(wolfxMayConnect(false, 1000, 2000));
-  CHECK(wolfxMayConnect(true, 2000, 2000));
-  CHECK(wolfxMayConnect(true, 2001, 2000));
-  // Millis wrap: deadline just past the 2^32 boundary.
-  CHECK(!wolfxMayConnect(true, 0xFFFFFFF0u, 100u));
-  CHECK(wolfxMayConnect(true, 100u, 100u));
-  CHECK(wolfxMayConnect(false, 0xFFFFFFF0u, 100u));
+  // TLS heap OOM disposition (0.2.18): -141 defers the job that
+  // hit it; no EEW socket is disconnected for a non-EEW
+  // handshake.  The decision takes no socket-state argument, so
+  // every EEW-route state combination has the same outcome.
+  CHECK(tlsOomDisposition(-141) == TlsOomDisposition::kJobDefers);
+  CHECK(tlsOomDisposition(0) == TlsOomDisposition::kNotTlsOom);
+  CHECK(tlsOomDisposition(-32512) ==
+        TlsOomDisposition::kNotTlsOom);
+  // A -141 fetch fails at once into host backoff: no 1 s retry
+  // into the same heap state.  Other transport failures keep
+  // the retry shape, and a non-OOM TLS code does not block it.
+  CHECK(!httpShouldRetry(HttpGetError::kConnect, 0, false, 0, 3,
+                         -141));
+  CHECK(httpShouldRetry(HttpGetError::kConnect, 0, false, 0, 3,
+                        0));
+  CHECK(httpShouldRetry(HttpGetError::kConnect, 0, false, 0, 3,
+                        -32512));
+  // Wolfx/P2PQuake silence: strictly over 60 s, never-connected
+  // is not silence, and a just-connected socket is not silent.
+  CHECK(!wsSilentTooLong(1000000, 1000000));
+  CHECK(!wsSilentTooLong(1000000, 1000000 + kWsSilenceTimeoutUs));
+  CHECK(wsSilentTooLong(1000000,
+                        1000000 + kWsSilenceTimeoutUs + 1));
+  CHECK(!wsSilentTooLong(0, 100000000000LL));
+  CHECK(kWsSilenceTimeoutUs == 60LL * 1000000LL);
 }
 
 static void testFetchBackoffAndLogGate() {

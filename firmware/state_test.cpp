@@ -545,6 +545,109 @@ static void testTrackerSeeding() {
   }
 }
 
+static void testStartupSendAndRestartSilence() {
+  const int64_t now = 1765620000;
+  // Weather, no restored state: an in-force warning applied on
+  // the first cycle is sendable (not seeded away), and the sent
+  // snapshot taken for persistence is exactly what was sent.
+  {
+    WeatherStateTable table;
+    AreaObservation obs;
+    obs.areaCode = 131010;
+    obs.kindCodes = {3, 10};
+    obs.reportEpoch = now;
+    table.apply({obs}, now);
+    auto changes = table.collectSendable(now);
+    CHECK(changes.size() == 1);
+    CHECK(changes[0].areaCode == 131010);
+    auto snap = table.sentSnapshot();
+    CHECK(snap.size() == 1);
+    CHECK(snap[0].first == 131010);
+    CHECK(snap[0].second == std::vector<int>{3});
+    // Restart with that snapshot restored: same observation is
+    // silent, so a restart does not re-broadcast every warning.
+    WeatherStateTable restarted;
+    restarted.restoreSentSnapshot(snap[0].first, snap[0].second,
+                                  now);
+    // First observation after restart is applied, not seeded:
+    // unchanged warning (advisory included) stays silent.
+    restarted.apply({obs}, now + 60);
+    CHECK(restarted.collectSendable(now + 60).empty());
+    // A kind added while down is in the first observation of
+    // another restart and sends (seeding it would lose it).
+    WeatherStateTable added_restart;
+    added_restart.restoreSentSnapshot(131010, {3}, now);
+    AreaObservation added = obs;
+    added.kindCodes = {3, 5, 10};
+    added.reportEpoch = now + 180;
+    added_restart.apply({added}, now + 180);
+    auto added_changes = added_restart.collectSendable(now + 180);
+    CHECK(added_changes.size() == 1);
+    // A warning lifted while down produces a lifted entry, not
+    // silence: restore, then observe the area with no warning.
+    WeatherStateTable lifted;
+    lifted.restoreSentSnapshot(131010, {3}, now);
+    AreaObservation clear;
+    clear.areaCode = 131010;
+    clear.kindCodes = {10};
+    clear.reportEpoch = now + 240;
+    lifted.apply({clear}, now + 240);
+    CHECK(lifted.collectSendable(now + 240).empty());
+    auto lifted_entries = lifted.collectLifted(now + 300, 0);
+    CHECK(lifted_entries.size() == 1);
+    CHECK(lifted_entries[0].first == 131010);
+    CHECK(lifted_entries[0].second.size() == 1);
+    CHECK(lifted_entries[0].second[0].code == 3);
+  }
+  // Volcano/river, no restored state: first apply broadcasts.
+  // With the sent snapshot restored (seed + restoreSent, the
+  // sketch's restore path), the same report is silent.
+  {
+    ParsedVolcano aso;
+    aso.volcano_name_jp = "阿蘇山";
+    aso.volcano_code = 503;
+    aso.level = 2;
+    aso.condition = "継続";
+    aso.warning_type_jp = "噴火警報（火口周辺）";
+    aso.report_time = "09:30";
+    VolcanoTracker fresh;
+    auto first = fresh.apply(aso, now);
+    CHECK(first.has_value() && first->report.has_value());
+    CHECK(!fresh.apply(aso, now + 60).has_value());
+    VolcanoTracker restarted;
+    restarted.seed(aso, now);
+    restarted.restoreSent(aso.volcano_name_jp, true, 2, "継続",
+                          aso.warning_type_jp);
+    CHECK(!restarted.apply(aso, now + 120).has_value());
+    ParsedVolcano up = aso;
+    up.level = 3;
+    up.condition = "引上げ";
+    up.last_level = 2;
+    auto raised = restarted.apply(up, now + 180);
+    CHECK(raised.has_value() && raised->report.has_value());
+  }
+  {
+    ParsedRiver river;
+    river.river_name_jp = "筑後川";
+    river.river_code = "8909050001";
+    river.level = 4;
+    river.report_time = "10:15";
+    RiverTracker fresh;
+    auto first = fresh.apply(river, now);
+    CHECK(first.has_value() && first->report.has_value());
+    CHECK(!fresh.apply(river, now + 60).has_value());
+    RiverTracker restarted;
+    restarted.seed(river, now);
+    restarted.restoreSent(river.river_name_jp, river.river_code,
+                          true, 4);
+    CHECK(!restarted.apply(river, now + 120).has_value());
+    ParsedRiver up = river;
+    up.level = 5;
+    auto raised = restarted.apply(up, now + 180);
+    CHECK(raised.has_value() && raised->report.has_value());
+  }
+}
+
 int main() {
   testHashes();
   testRoundTrip();
@@ -554,6 +657,7 @@ int main() {
   testSuppression();
   testPrimeAndDiff();
   testTrackerSeeding();
+  testStartupSendAndRestartSilence();
   std::printf("state_test: %d checks, %d failures\n", g_checks,
               g_failures);
   return g_failures == 0 ? 0 : 1;
