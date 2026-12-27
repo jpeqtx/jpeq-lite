@@ -40,6 +40,17 @@ bool containsJapanese(const std::string& s) {
 }
 
 std::string fmt(const char* f, double v) {
+  // "%.1f" by integer arithmetic (0.2.21): float printf pulls
+  // _dtoa_r, which mallocs, and that malloc is where a
+  // corrupted heap first aborts on the device.  Every call
+  // site in this file passes "%.1f"; anything else keeps the
+  // snprintf form.
+  if (std::strcmp(f, "%.1f") == 0) {
+    long long t = llround(v * 10.0);
+    long long a = t < 0 ? -t : t;
+    return std::string(t < 0 ? "-" : "") +
+           std::to_string(a / 10) + "." + std::to_string(a % 10);
+  }
   char buf[64];
   std::snprintf(buf, sizeof(buf), f, v);
   return buf;

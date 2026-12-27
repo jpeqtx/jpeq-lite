@@ -242,22 +242,26 @@ inline uint64_t fnv1a64(std::string_view text) {
   return h;
 }
 
-// CRC-32 (IEEE 802.3, reflected), table built on first use.
+// CRC-32 (IEEE 802.3, reflected).  The table is a compile-time
+// constant (0.2.21): the first-use initialisation it replaces
+// had no synchronisation, and crc32 is reachable from more
+// than one task.
 inline uint32_t crc32(std::string_view data) {
-  static uint32_t table[256];
-  static bool ready = false;
-  if (!ready) {
-    for (uint32_t i = 0; i < 256; ++i) {
-      uint32_t c = i;
-      for (int k = 0; k < 8; ++k)
-        c = (c & 1) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
-      table[i] = c;
+  struct Table {
+    uint32_t v[256];
+    constexpr Table() : v{} {
+      for (uint32_t i = 0; i < 256; ++i) {
+        uint32_t c = i;
+        for (int k = 0; k < 8; ++k)
+          c = (c & 1) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+        v[i] = c;
+      }
     }
-    ready = true;
-  }
+  };
+  static constexpr Table table;
   uint32_t crc = 0xFFFFFFFFu;
   for (char ch : data)
-    crc = table[(crc ^ static_cast<unsigned char>(ch)) & 0xFF] ^
+    crc = table.v[(crc ^ static_cast<unsigned char>(ch)) & 0xFF] ^
           (crc >> 8);
   return crc ^ 0xFFFFFFFFu;
 }

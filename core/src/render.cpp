@@ -1,6 +1,7 @@
 #include "jpeq_lite/render.hpp"
 
 #include <cstdio>
+#include <cmath>  // llround
 
 namespace jpeq_lite {
 namespace {
@@ -61,11 +62,26 @@ std::string val_num(const std::optional<int64_t>& v, const char* key) {
   return num(*v);
 }
 
+// Integer fixed-point formatting (0.2.21): float printf pulls
+// _dtoa_r, which mallocs; on the device that malloc is where a
+// corrupted heap first aborts (router coredump, 2026-12-27).
+// Same strings for the values rendered here, no allocation.
+std::string fmt_fixed(double v, int decimals) {
+  long long scale = 1;
+  for (int i = 0; i < decimals; ++i) scale *= 10;
+  long long t = llround(v * static_cast<double>(scale));
+  long long a = t < 0 ? -t : t;
+  std::string frac = std::to_string(a % scale);
+  frac = std::string(static_cast<size_t>(decimals) - frac.size(),
+                     '0') +
+         frac;
+  return std::string(t < 0 ? "-" : "") + std::to_string(a / scale) +
+         "." + frac;
+}
+
 std::string magnitude_text(const Spec& s) {
   if (!s.magnitude) return "(magnitude missing)";
-  char buf[32];
-  std::snprintf(buf, sizeof(buf), "%.1f", *s.magnitude);
-  return buf;
+  return fmt_fixed(*s.magnitude, 1);
 }
 std::string depth_text(const Spec& s) {
   if (!s.depth_km) return "(depth missing)";
@@ -484,11 +500,12 @@ std::vector<std::string> Renderer::mt44_extras(
     double lat = s.a12 ? (*s.a12 * 180.0 / 65535.0 - 90.0) : 0;
     double lon = s.a13 ? (*s.a13 * 360.0 / 131071.0 - 180.0) : 0;
     std::snprintf(buf, sizeof(buf),
-        "Target ellipse: centre %.5f, %.5f | semi-major %s | semi-minor %s | azimuth %.2f deg",
-        lat, lon,
+        "Target ellipse: centre %s, %s | semi-major %s | semi-minor %s | azimuth %s deg",
+        fmt_fixed(lat, 5).c_str(), fmt_fixed(lon, 5).c_str(),
         en("dcx_ellipse_axis_radius", s.a14, std::string_view("Radius")).c_str(),
         en("dcx_ellipse_axis_radius", s.a15, std::string_view("Radius")).c_str(),
-        -90.0 + 180.0 * (s.a16 ? *s.a16 : 0) / 64.0);
+        fmt_fixed(-90.0 + 180.0 * (s.a16 ? *s.a16 : 0) / 64.0, 2)
+            .c_str());
     lines.push_back(h + " " + buf);
   }
   if (s.a18 && *s.a18) {
@@ -500,14 +517,14 @@ std::vector<std::string> Renderer::mt44_extras(
   if ((s.ex3 && *s.ex3) || (s.ex4 && *s.ex4) || (s.ex5 && *s.ex5) || (s.ex6 && *s.ex6) || (s.ex7 && *s.ex7)) {
     char buf[320];
     std::snprintf(buf, sizeof(buf),
-        "Additional area: %s | ellipse centre %.5f, %.5f | semi-major %s | semi-minor %s | azimuth %.2f deg",
+        "Additional area: %s | ellipse centre %s, %s | semi-major %s | semi-minor %s | azimuth %s deg",
         en("dcx_evacuate_direction", s.ex2,
            std::string_view("Evacuate direction")).c_str(),
--90.0 + 180.0 * (s.ex3 ? *s.ex3 : 0) / 131071.0,
-        45.0 + 180.0 * (s.ex4 ? *s.ex4 : 0) / 131071.0,
+fmt_fixed(-90.0 + 180.0 * (s.ex3 ? *s.ex3 : 0) / 131071.0, 5).c_str(),
+        fmt_fixed(45.0 + 180.0 * (s.ex4 ? *s.ex4 : 0) / 131071.0, 5).c_str(),
         en("dcx_ellipse_axis_radius", s.ex5, std::string_view("Radius")).c_str(),
         en("dcx_ellipse_axis_radius", s.ex6, std::string_view("Radius")).c_str(),
-        -90.0 + 180.0 * (s.ex7 ? *s.ex7 : 0) / 128.0);
+        fmt_fixed(-90.0 + 180.0 * (s.ex7 ? *s.ex7 : 0) / 128.0, 2).c_str());
     lines.push_back(h + " " + buf);
   }
   if (s.hazard_detail || s.b4_bits) {
@@ -1144,9 +1161,8 @@ std::vector<std::string> Renderer::render(const Spec& s) const {
     add_list("prefectures", s.prefectures, s.has_prefectures);
     add_list("regions", s.regions, s.has_regions);
     if (s.magnitude) {
-      char buf[32];
-      std::snprintf(buf, sizeof(buf), "%.1f", *s.magnitude);
-      fields["magnitude"] = buf;  // Python str(float) for x.y values
+      fields["magnitude"] =
+          fmt_fixed(*s.magnitude, 1);  // Python str(float) x.y
     }
     if (s.assumptive_hypocenter) fields["assumptive_hypocenter"] = "True";
     if (s.ex11) fields["ex11"] = "True";

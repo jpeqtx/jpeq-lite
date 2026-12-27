@@ -81,6 +81,7 @@
 #include <sys/time.h>
 #include <time.h>
 #include <cstdarg>
+#include <cmath>  // llround (integer fixed-point formatting)
 #include <new>  // std::bad_alloc containment (marine audit)
 
 #include "freertos/FreeRTOS.h"
@@ -151,6 +152,8 @@
 // taking these types before their definitions.
 struct PsramBody;
 struct MailJob;
+static void fmt_tenths(char* buf, size_t n, double v);
+static void fmt_snr_x4(char* buf, size_t n, int snr_x4);
 // Channel name/key: public, hardcode approved by YNGMT 2026-12-13.
 // Key changed EQ== -> AQ== 2026-12-14: JPEQLITE+EQ== hashes to
 // 0x08, the same as LongFast+AQ==, so receivers could not tell the
@@ -302,7 +305,15 @@ struct MailJob;
 // manifest (2026-12-22), and the manifest version space is
 // shared, so the firmware patch skips it to avoid any
 // already-applied comparison swallowing this build.
-#define JPEQLITE_FW_PATCH 20
+// 21: panic-loop repair (2026-12-27): boot-loop safe mode
+//     (RTC young-boot streak; non-emergency work stops, the
+//     emergency routes and an early OTA check stay up);
+//     held/tornado and copy-mirror race fixes; larger PSRAM
+//     task stacks (tx/discord/net/sat high-water marks were
+//     708/1264/1984/2124); integer fixed-point formatting in
+//     place of float printf on the router/EEW/EQ/RX paths;
+//     coredump backtrace widened to 16 frames.
+#define JPEQLITE_FW_PATCH 21
 #endif
 #define JPEQLITE_STR2(x) #x
 #define JPEQLITE_STR(x) JPEQLITE_STR2(x)
@@ -725,31 +736,42 @@ static volatile uint32_t g_alive_tx = 0, g_alive_mqtt = 0,
 // (build_test_message / health record).  A spinlock guards the
 // short updates; judgement works on a snapshot copy.
 static jpeqlite_ops::CopyHealth g_discord_health, g_mqtt_health;
-static portMUX_TYPE g_copy_health_mux = portMUX_INITIALIZER_UNLOCKED;
+// Mutex, not a portMUX critical section (0.2.21): the snapshot
+// copy is ~1 KiB and must not run with interrupts off.  Created
+// in setup before any task or restore path uses it; a null
+// mutex means setup has not created it yet and only setup is
+// running.
+static SemaphoreHandle_t g_copy_health_mutex = nullptr;
+struct CopyHealthLock {
+  bool held = false;
+  CopyHealthLock() {
+    if (g_copy_health_mutex &&
+        xSemaphoreTake(g_copy_health_mutex, portMAX_DELAY) == pdTRUE)
+      held = true;
+  }
+  ~CopyHealthLock() {
+    if (held) xSemaphoreGive(g_copy_health_mutex);
+  }
+};
 static void copy_health_queued(jpeqlite_ops::CopyHealth& h,
                                bool emergency) {
-  portENTER_CRITICAL(&g_copy_health_mux);
+  CopyHealthLock lock;
   h.note_queued(millis(), emergency);
-  portEXIT_CRITICAL(&g_copy_health_mux);
 }
 static void copy_health_dequeued(jpeqlite_ops::CopyHealth& h) {
-  portENTER_CRITICAL(&g_copy_health_mux);
+  CopyHealthLock lock;
   h.note_dequeued();
-  portEXIT_CRITICAL(&g_copy_health_mux);
 }
 static void copy_health_outcome(jpeqlite_ops::CopyHealth& h,
                                 jpeqlite_ops::CopyOutcome outcome,
                                 bool emergency) {
-  portENTER_CRITICAL(&g_copy_health_mux);
+  CopyHealthLock lock;
   h.note_outcome(outcome, emergency, millis());
-  portEXIT_CRITICAL(&g_copy_health_mux);
 }
 static jpeqlite_ops::CopyHealth copy_health_snapshot(
     const jpeqlite_ops::CopyHealth& h) {
-  portENTER_CRITICAL(&g_copy_health_mux);
-  jpeqlite_ops::CopyHealth copy = h;
-  portEXIT_CRITICAL(&g_copy_health_mux);
-  return copy;
+  CopyHealthLock lock;
+  return h;
 }
 // Queued-copy mirrors, persisted in state_store so a reboot does
 // not lose Discord/MQTT copies whose LoRa chunk already went
@@ -809,6 +831,47 @@ static const char* processing_name(uint8_t kind) {
 // cycle) because persist_save/restore below serialise them.
 static std::vector<jpeq_lite::NetMessage> g_suppressed_pending;
 static jpeqlite_ops::TornadoStages g_tornado_stages;
+// Guards g_suppressed_pending and g_tornado_stages (0.2.21):
+// net_task mutates them while housekeep serialises them in
+// persist_save_locked; unguarded, a vector reallocation during
+// the housekeep walk reads freed memory.  Created in setup
+// before tasks start; null means setup-only access.
+static SemaphoreHandle_t g_held_mutex = nullptr;
+struct HeldLock {
+  bool held = false;
+  HeldLock() {
+    if (g_held_mutex &&
+        xSemaphoreTake(g_held_mutex, portMAX_DELAY) == pdTRUE)
+      held = true;
+  }
+  ~HeldLock() {
+    if (held) xSemaphoreGive(g_held_mutex);
+  }
+};
+// ---- boot-loop safe mode (0.2.21) -----------------------------------
+// A confirmed image that starts panicking young every boot
+// (2026-12-27: ~4 s interval, hundreds of boots) never reaches
+// the boot+3 min OTA check, so OTA cannot repair it and the
+// emergency routes flap with it.  RTC memory keeps a streak of
+// consecutive young boots across panic/watchdog/software
+// restarts; housekeep clears it after 180 s of continuous
+// uptime, and a power-on/external reset clears it too (a human
+// power cycle returns to normal operation).  At streak >= 4
+// (safe mode) non-emergency work stops -- net fetch cycles,
+// Discord/MQTT copies, mail except log export, state saves,
+// held/copy re-presentation -- while satellite RX, router,
+// both EEW WebSockets, LoRa TX, DM radio and an early OTA
+// check stay up.  At streak >= 12 (deep safe mode) state
+// restore and log file work stop as well; dedup records are
+// lost and a re-send may follow, which is the sending side of
+// the choice against a unit that cannot stay up.
+static RTC_DATA_ATTR uint32_t g_rtc_boot_magic = 0;
+static RTC_DATA_ATTR uint32_t g_rtc_boot_streak = 0;
+static constexpr uint32_t kRtcBootMagic = 0x4A514C42u;  // "JQLB"
+static uint32_t g_boot_streak = 0;
+static bool g_safe_mode = false;
+static bool g_deep_safe_mode = false;
+static bool g_boot_streak_cleared = false;
 static jpeqlite_ops::CycleStats g_weather_cycle_stats;
 // Watchdog stale record in RTC memory: survives the watchdog
 // panic reboot (not a power loss; the state_store copy covers
@@ -1851,9 +1914,14 @@ static Sx1262 g_radio;
 // lose a just-queued copy -- recorded here, not hidden.
 struct CopyMirrorLock {
   bool held = false;
+  // ok() is false only when the mutex exists but could not be
+  // taken: callers must then skip the mirror access entirely.
+  // The 0.2.20 form fell through and touched the mirrors
+  // unguarded on timeout, racing the other mirror users.
+  bool ok() const { return held || g_copy_mirror_mutex == nullptr; }
   CopyMirrorLock() {
     if (g_copy_mirror_mutex &&
-        xSemaphoreTake(g_copy_mirror_mutex, pdMS_TO_TICKS(100)) ==
+        xSemaphoreTake(g_copy_mirror_mutex, pdMS_TO_TICKS(1000)) ==
             pdTRUE)
       held = true;
   }
@@ -1861,8 +1929,10 @@ struct CopyMirrorLock {
     if (held) xSemaphoreGive(g_copy_mirror_mutex);
   }
 };
+static volatile uint32_t g_mirror_lock_timeouts = 0;
 static void discord_mirror_add(const char* text, bool urgent) {
   CopyMirrorLock lock;
+  if (!lock.ok()) { ++g_mirror_lock_timeouts; return; }
   if (g_discord_mirror.size() <
       jpeq_lite::state_store::kMaxDiscordCopies)
     g_discord_mirror.push_back({urgent, text});
@@ -1870,6 +1940,7 @@ static void discord_mirror_add(const char* text, bool urgent) {
 }
 static void discord_mirror_remove(const char* text, bool urgent) {
   CopyMirrorLock lock;
+  if (!lock.ok()) { ++g_mirror_lock_timeouts; return; }
   for (auto it = g_discord_mirror.begin();
        it != g_discord_mirror.end(); ++it)
     if (it->urgent == urgent && it->text == text) {
@@ -1882,6 +1953,7 @@ static void mqtt_mirror_add(int prio, const char* topic,
                             const uint8_t* data, std::size_t len,
                             bool front = false) {
   CopyMirrorLock lock;
+  if (!lock.ok()) { ++g_mirror_lock_timeouts; return; }
   jpeq_lite::state_store::MqttCopyPersist copy;
   copy.priority = prio;
   copy.topic = topic;
@@ -1896,6 +1968,7 @@ static void mqtt_mirror_add(int prio, const char* topic,
 static void mqtt_mirror_remove(int prio, const char* topic,
                                const uint8_t* data, std::size_t len) {
   CopyMirrorLock lock;
+  if (!lock.ok()) { ++g_mirror_lock_timeouts; return; }
   for (auto it = g_mqtt_mirror.begin(); it != g_mqtt_mirror.end();
        ++it)
     if (it->priority == prio && it->topic == topic &&
@@ -2018,6 +2091,11 @@ static bool mqtt_enqueue(const std::vector<uint8_t>& envelope, int prio,
 }
 
 static void mqtt_task(void*) {
+  if (g_safe_mode) {
+    // Copies stay queued (mirrors stay on flash); the broker
+    // connection is non-emergency work and stays down.
+    for (;;) { ++g_alive_mqtt; vTaskDelay(pdMS_TO_TICKS(1000)); }
+  }
   WiFiClient plain;
   WiFiClientSecure tls;
   tls.useBuiltinCACertBundle();  // verify broker (SMTP/Discord form)
@@ -2442,6 +2520,9 @@ static bool discord_post_once(DiscordSession& session,
 }
 
 static void discord_task(void*) {
+  if (g_safe_mode) {
+    for (;;) { ++g_alive_discord; vTaskDelay(pdMS_TO_TICKS(1000)); }
+  }
   auto url = jpeq_send::parse_webhook_url(JPEQ_DISCORD_WEBHOOK);
   for (;;) {
     ++g_alive_discord;
@@ -3815,14 +3896,16 @@ static void dm_packet_run(RxRaw& raw) {
       auto action = g_dm_rx_policy.on_undecryptable(
           true, rx.header.channel_hash, rx.header.want_ack(), from,
           now_sec);
+      char snr_text[16];
+      fmt_snr_x4(snr_text, sizeof(snr_text), raw.snr_x4);
       Serial.printf(
           "[rx] undecryptable DM from=%s id=%08lx hash=0x%02x "
-          "want_ack=%d sender_key=%s rssi=%d snr=%.2f action=%s\n",
+          "want_ack=%d sender_key=%s rssi=%d snr=%s action=%s\n",
           jpeq_send::node_id_string(from).c_str(),
           (unsigned long)rx.header.id, rx.header.channel_hash,
           rx.header.want_ack() ? 1 : 0,
           sender_key_known ? "known(stale?)" : "unknown",
-          (int)raw.rssi, raw.snr_x4 / 4.0,
+          (int)raw.rssi, snr_text,
           jpeq_send::undecryptable_action_name(action));
       persist_logf(LogLvl::kWarn,
                    "[rx] undecryptable DM from=%s hash=0x%02x "
@@ -3949,11 +4032,13 @@ static void dm_packet_run(RxRaw& raw) {
     }
     if (rx.data.portnum != jpeq_send::kPortText) return;
     std::string text(rx.data.payload.begin(), rx.data.payload.end());
-    Serial.printf("[rx %s %s id=%08lx rssi=%d snr=%.2f] %s\n",
+    char snr_text[16];
+    fmt_snr_x4(snr_text, sizeof(snr_text), raw.snr_x4);
+    Serial.printf("[rx %s %s id=%08lx rssi=%d snr=%s] %s\n",
                   to_us ? "DM" : "CH",
                   jpeq_send::node_id_string(from).c_str(),
                   (unsigned long)rx.header.id, (int)raw.rssi,
-                  raw.snr_x4 / 4.0, text.c_str());
+                  snr_text, text.c_str());
     if (!to_us) return;  // channel text is never answered
     ++g_dm_rx;
     // wantAck DM -> Routing ACK back (Meshtastic behaviour; the
@@ -4804,6 +4889,11 @@ static void record_tsunami_broadcast(
 // Persist current state (trackers + processed ids + memorial /
 // scheduled keys).  Called on change and once a minute.
 static void persist_save_locked() {
+  // Safe mode: no state file writes at all.  In-RAM slot keys
+  // still advance, so [[SCH_TX]]/memorial do not repeat within
+  // the boot; a later normal boot re-derives from the last
+  // saved state (err toward sending).
+  if (g_safe_mode) return;
   using namespace jpeq_lite::state_store;
   PersistedState st;
   st.saved_epoch = now_epoch_sec();
@@ -4879,9 +4969,18 @@ static void persist_save_locked() {
   //    applied only at flush, so the repeated broadcast is
   //    re-offered after reboot (pipeline.hpp) -- re-reception
   //    recovery, unchanged.
-  for (const auto& [key, stage] : g_tornado_stages.entries())
+  // Snapshot under g_held_mutex, serialise the copies: net_task
+  // keeps mutating the originals meanwhile (0.2.21 race fix).
+  std::vector<std::pair<std::string, int>> tornado_snapshot;
+  std::vector<jpeq_lite::NetMessage> held_snapshot;
+  {
+    HeldLock lock;
+    tornado_snapshot = g_tornado_stages.entries();
+    held_snapshot = g_suppressed_pending;
+  }
+  for (const auto& [key, stage] : tornado_snapshot)
     st.tornado_stages.push_back({key, stage});
-  for (const auto& msg : g_suppressed_pending) {
+  for (const auto& msg : held_snapshot) {
     HeldMessagePersist h;
     h.dc = msg.dc;
     h.is_test = msg.is_test;
@@ -4912,6 +5011,13 @@ static void persist_save_locked() {
   }
   {
     CopyMirrorLock lock;
+    if (!lock.ok()) {
+      // Never write a state file with the copy sections
+      // silently emptied; retry on the next housekeep second.
+      ++g_mirror_lock_timeouts;
+      g_persist_dirty = true;
+      return;
+    }
     st.discord_copies = g_discord_mirror;
     st.mqtt_copies = g_mqtt_mirror;
   }
@@ -4958,7 +5064,21 @@ static void persist_restore() {
   // setup, so nothing posts before WiFi is up -- the Discord
   // worker drops with a recorded reason if WiFi is still down,
   // as it does for any queued copy).
-  {
+  if (g_safe_mode) {
+    // Safe mode: dedup/tracker state above and below is still
+    // restored, but held messages, queued copies and tornado
+    // stages are not re-presented -- the re-presentation path
+    // is one of the suspects for the young-boot crash, and the
+    // copies remain in the state file for the next normal boot.
+    persist_logf(LogLvl::kWarn,
+                 "[state] safe mode: held/copies/tornado "
+                 "restore skipped (held=%lu discord=%lu "
+                 "mqtt=%lu tornado=%lu kept on flash)",
+                 (unsigned long)g_persist.held_messages.size(),
+                 (unsigned long)g_persist.discord_copies.size(),
+                 (unsigned long)g_persist.mqtt_copies.size(),
+                 (unsigned long)g_persist.tornado_stages.size());
+  } else {
     std::vector<std::pair<std::string, int>> stages;
     for (const auto& t : g_persist.tornado_stages)
       stages.push_back({t.key, t.stage});
@@ -4977,6 +5097,7 @@ static void persist_restore() {
         msg.lines.push_back({line.text, line.priority});
       for (const auto& facet : h.facets)
         msg.cross.add(facet.subject, facet.name, facet.value);
+      HeldLock lock;
       if (g_suppressed_pending.size() < 32)
         g_suppressed_pending.push_back(std::move(msg));
     }
@@ -5017,6 +5138,8 @@ static void persist_restore() {
                    (unsigned long)g_persist.tornado_stages.size(),
                    (unsigned long)g_suppressed_pending.size(),
                    restored_discord, restored_mqtt);
+  }
+  {
     if (!g_persist.wdt_stale_task.empty())
       persist_logf(LogLvl::kError,
                    "[wdt] previous stale task=%s age=%llds "
@@ -5383,12 +5506,13 @@ static void handle_network_eq(const jpeq_lite::ParsedEq& parsed,
   auto msg = g_pipeline->net_renderer().renderEq(eq, opt);
   msg.source_tag = source_tag;
   int queued = offer_net_message(msg);
-  Serial.printf("[eq] %s M=%.1f I=%d queued=%d\n", eq.event_id.c_str(),
-                eq.magnitude ? *eq.magnitude : -1.0, eq.max_scale,
-                queued);
-  persist_logf(LogLvl::kInfo, "[eq] %s M=%.1f I=%d queued=%d",
-               eq.event_id.c_str(),
-               eq.magnitude ? *eq.magnitude : -1.0, eq.max_scale,
+  char mag_text[16];
+  fmt_tenths(mag_text, sizeof(mag_text),
+             eq.magnitude ? *eq.magnitude : -1.0);
+  Serial.printf("[eq] %s M=%s I=%d queued=%d\n", eq.event_id.c_str(),
+                mag_text, eq.max_scale, queued);
+  persist_logf(LogLvl::kInfo, "[eq] %s M=%s I=%d queued=%d",
+               eq.event_id.c_str(), mag_text, eq.max_scale,
                queued);
   char clk[16];
   clock_string(clk, sizeof(clk));
@@ -5397,10 +5521,9 @@ static void handle_network_eq(const jpeq_lite::ParsedEq& parsed,
   // RX = received summary; the rendered telegram goes to TX.
   char summary[160];
   std::snprintf(summary, sizeof(summary),
-                "EQ received via %s: %s M%.1f I=%d queued=%d",
-                source_tag, eq.event_id.c_str(),
-                eq.magnitude ? *eq.magnitude : -1.0, eq.max_scale,
-                queued);
+                "EQ received via %s: %s M%s I=%d queued=%d",
+                source_tag, eq.event_id.c_str(), mag_text,
+                eq.max_scale, queued);
   display_note_rx(label, summary, 1);
 }
 
@@ -6600,6 +6723,21 @@ static void mail_task(void*) {
     if (xQueueReceive(g_mail_queue, &job, pdMS_TO_TICKS(1000)) !=
         pdTRUE)
       continue;
+    // Safe mode: only log export (kind 1/2) runs, so the crash
+    // record still reaches the PC; deep safe mode runs nothing.
+    if (g_deep_safe_mode ||
+        (g_safe_mode && job.kind != 1 && job.kind != 2)) {
+      persist_logf(LogLvl::kWarn,
+                   "[mail] safe mode: job kind=%d dropped",
+                   job.kind);
+      delete job.log_attachments;
+      delete job.log_body;
+      if (job.kind == 1 || job.kind == 2) {
+        g_log_export_queued = false;
+        g_log_export_retry_ms = millis() + 60000;
+      }
+      continue;
+    }
     // Entrance containment: allocation failure in mail building
     // drops this job (logged by kind); log-export jobs stay
     // pending on flash and housekeep re-queues them.
@@ -6649,9 +6787,13 @@ static void weather_send_changes() {
     // inside its 120 s window; Lite holds the rendered message
     // like volcano/river and sends it when the window ends, so
     // a warning issued during startup is not lost.
-    if (g_suppressed_pending.size() < 32)
-      g_suppressed_pending.push_back(msg);
-    else
+    bool held_ok;
+    {
+      HeldLock lock;
+      held_ok = g_suppressed_pending.size() < 32;
+      if (held_ok) g_suppressed_pending.push_back(msg);
+    }
+    if (!held_ok)
       persist_logf(LogLvl::kWarn,
                    "[wx] held-message queue full, %lu area "
                    "changes dropped at startup",
@@ -7192,9 +7334,13 @@ static void offer_or_hold(const jpeq_lite::NetMessage& msg) {
   // rendered message and flush when the window ends; nothing
   // is consumed silently inside the window.
   if (startup_suppressed()) {
-    if (g_suppressed_pending.size() < 32)
-      g_suppressed_pending.push_back(msg);
-    else
+    bool held_ok;
+    {
+      HeldLock lock;
+      held_ok = g_suppressed_pending.size() < 32;
+      if (held_ok) g_suppressed_pending.push_back(msg);
+    }
+    if (!held_ok)
       persist_logf(LogLvl::kWarn,
                    "[startup] held-message queue full, message "
                    "dropped lines=%lu",
@@ -7734,7 +7880,12 @@ static void tornado_cycle() {
     // Stage record is persisted (g_tornado_stages): after a
     // reboot a 50 repeat of a validity whose 51 already sent is
     // still a duplicate, and a 51 never sent is not suppressed.
-    if (!g_tornado_stages.should_send(key, stage)) {
+    bool tornado_send;
+    {
+      HeldLock lock;
+      tornado_send = g_tornado_stages.should_send(key, stage);
+    }
+    if (!tornado_send) {
       g_processed_ids.recordId(cand.eid);
       ++stats.duplicate;
       persist_save();
@@ -7776,7 +7927,10 @@ static void tornado_cycle() {
                    offer_result_name(result));
       continue;
     }
-    g_tornado_stages.record(key, stage);
+    {
+      HeldLock lock;
+      g_tornado_stages.record(key, stage);
+    }
     g_processed_ids.recordId(cand.eid);
     if (result == R::kQueued) {
       ++stats.sent;
@@ -8476,7 +8630,7 @@ static std::string build_test_message(const char* tag, bool discord_self) {
   // Satellite counts active only with a frame inside 180 s;
   // before the first frame after boot it is inactive, which
   // is the truthful state for a receiver still acquiring.
-  bool fetch_ok = !fetch_degraded();
+  bool fetch_ok = !g_safe_mode && !fetch_degraded();
   bool sat_ok = g_sat_watch.have_frame() &&
                 g_sat_watch.frame_age_ms(millis()) <= 180000;
   int active = (lora_ok ? 1 : 0) + (mqtt_ok ? 1 : 0) +
@@ -8508,6 +8662,11 @@ static std::string build_test_message(const char* tag, bool discord_self) {
       cfg.enable_megaquake ? "ACTIVE" : "INACTIVE",
       cfg.enable_warning ? weather_level_text : "INACTIVE",
       cfg.enable_jalert ? "ACTIVE" : "INACTIVE");
+  if (g_safe_mode) {
+    std::string out = buf;
+    out += g_deep_safe_mode ? "|MODE:DEEP-SAFE" : "|MODE:SAFE";
+    return out;
+  }
   return buf;
 }
 
@@ -8640,6 +8799,19 @@ static void net_task(void*) {
   while (WiFi.status() != WL_CONNECTED ||
          now_epoch_sec() < 1577836800)
     vTaskDelay(pdMS_TO_TICKS(500));
+  if (g_safe_mode) {
+    // No fetch cycles at all: weather/tornado/volcano/river/
+    // typhoon/tsunami polling is the non-emergency load that
+    // stops; EEW WebSockets and satellite routes are separate
+    // tasks and keep running.  g_net_started still rises so
+    // [[SCH_TX]] reports the degraded state on schedule.
+    g_startup_suppress.begin(millis());
+    g_net_started = true;
+    persist_log(LogLvl::kWarn,
+                "[net] safe mode: fetch cycles stopped, "
+                "EEW/satellite/LoRa routes continue");
+    for (;;) vTaskDelay(pdMS_TO_TICKS(1000));
+  }
   note_processing(kProcFetchOther);
   run_contained("fetch-history", [] { history_fetch(); });
   // Python: 120 s suppression runs from periodic-loop start,
@@ -8664,13 +8836,17 @@ static void net_task(void*) {
     uint64_t now_ms = millis();
     // Flush weather/volcano/river messages held during
     // suppression.
-    if (!startup_suppressed() && !g_suppressed_pending.empty()) {
-      for (const auto& msg : g_suppressed_pending)
+    std::vector<jpeq_lite::NetMessage> held_flush;
+    if (!startup_suppressed()) {
+      HeldLock lock;
+      held_flush.swap(g_suppressed_pending);
+    }
+    if (!held_flush.empty()) {
+      for (const auto& msg : held_flush)
         offer_net_message(msg);
       Serial.printf("[net] flushed %lu held messages after "
                     "startup suppression\n",
-                    (unsigned long)g_suppressed_pending.size());
-      g_suppressed_pending.clear();
+                    (unsigned long)held_flush.size());
       // No immediate persist of the cleared held list: if the
       // unit reboots before these queued chunks transmit, the
       // persisted held copies re-offer them (arbiter dedup
@@ -9464,6 +9640,17 @@ static uint32_t quiet_blockers_now() {
   in.ms_since_brownout =
       esp_reset_reason() == ESP_RST_BROWNOUT ? millis() : UINT64_MAX;
   in.health_pending = g_health_gate != nullptr;
+  if (g_safe_mode) {
+    // Repair path: a looping unit may transmit marine/SCH_TX
+    // often enough that the normal 300 s since-TX rule would
+    // postpone the fix indefinitely.  EEW-active and a
+    // non-empty TX queue still block; only the time rules
+    // shrink.
+    jpeqlite::QuietThresholds th;
+    th.min_ms_since_last_tx = 30000;
+    th.min_uptime_ms = 30000;
+    return jpeqlite::quiet_blockers(in, th);
+  }
   return jpeqlite::quiet_blockers(in);
 }
 
@@ -9827,6 +10014,9 @@ static bool ota_apply_if_quiet() {
 // later instead of competing for the non-emergency TLS slot.
 // A forced check (operator request) proceeds as before.
 static bool ota_check_deferred() {
+  // Safe mode: Discord copies wait in queue by design, so the
+  // deferral would postpone the repair check forever.
+  if (g_safe_mode) return false;
   jpeqlite_ops::TlsInputs in;
   in.heap_tight = heap_tight_now();
   in.discord_active = g_discord_tls_active;
@@ -9844,7 +10034,12 @@ static void ota_task(void*) {
   // Internal stack (created without PSRAM caps): this task writes
   // flash, and a PSRAM-stack task writing flash asserts when the
   // cache is disabled.
-  uint64_t next_periodic_ms = millis() + 180000;  // boot + 3 min
+  // Safe mode checks early (boot + 20 s, deep + 10 s): the
+  // whole point is that OTA can still repair a looping unit.
+  uint64_t next_periodic_ms =
+      millis() + (g_deep_safe_mode ? 10000
+                  : g_safe_mode    ? 20000
+                                   : 180000);  // else boot + 3 min
   bool apply_armed = false;
   uint64_t last_blocker_log_ms = 0;
   for (;;) {
@@ -10536,7 +10731,8 @@ static void housekeep_file_work() {
   {
     static uint32_t saved_version = 0;
     static uint64_t last_save_ms = 0;
-    if (g_fs_ready && g_pipeline && g_pipeline_mutex &&
+    if (!g_safe_mode && g_fs_ready && g_pipeline &&
+        g_pipeline_mutex &&
         g_pipeline->state_version() != saved_version &&
         millis() - last_save_ms >= 5000) {
       std::string text;
@@ -10606,8 +10802,10 @@ static void housekeep_file_work() {
     Serial.printf("[log] cleared (removed=%d)\n", removed ? 1 : 0);
     persist_log(LogLvl::kInfo, "[log] cleared by serial command");
   }
-  log_flush_now();
-  log_export_housekeep();
+  if (!g_deep_safe_mode) {
+    log_flush_now();
+    log_export_housekeep();
+  }
   if (g_log_dump_lines > 0) {
     int n = g_log_dump_lines;
     g_log_dump_lines = 0;
@@ -10693,7 +10891,17 @@ static void housekeep_task(void*) {
     }
 
     note_processing(kProcHousekeep);
-    if (!eew_active_now() && g_dm_save_dirty) {
+    if (!g_boot_streak_cleared && millis() >= 180000) {
+      // 180 s of continuous uptime: this boot is not young, so
+      // the next restart starts a fresh streak.
+      g_boot_streak_cleared = true;
+      g_rtc_boot_streak = 0;
+      if (g_safe_mode)
+        persist_log(LogLvl::kWarn,
+                    "[boot] safe mode survived 180 s; streak "
+                    "cleared, next restart is normal operation");
+    }
+    if (!eew_active_now() && !g_safe_mode && g_dm_save_dirty) {
       g_dm_save_dirty = false;
       run_contained("housekeep-dm-save",
                     [] { dm_save_state(); });
@@ -10706,7 +10914,8 @@ static void housekeep_task(void*) {
                          [] { persist_save_now(); }))
         g_persist_dirty = true;
     }
-    if (!eew_active_now() && g_hist_queue && g_fs_ready) {
+    if (!eew_active_now() && !g_safe_mode && g_hist_queue &&
+        g_fs_ready) {
       HistLine hl;
       bool any = false;
       File f;
@@ -10808,11 +11017,15 @@ static void housekeep_task(void*) {
       persist_logf(
           LogLvl::kInfo,
           "[health2] heap_min=%lu psram_free=%lu tls=%d "
+          "safe=%d streak=%lu mirror_to=%lu "
           "proc=%s proc_age=%lus alloc_contained=%lu "
           "stack housekeep=%lu router=%lu net=%lu ws=%lu "
           "ws_wolfx=%lu eew=%lu sat=%lu tx=%lu",
           (unsigned long)ESP.getMinFreeHeap(),
           (unsigned long)ESP.getFreePsram(), tls_count,
+          g_deep_safe_mode ? 2 : g_safe_mode ? 1 : 0,
+          (unsigned long)g_boot_streak,
+          (unsigned long)g_mirror_lock_timeouts,
           processing_name(g_last_processing),
           (unsigned long)((millis() - g_last_processing_ms) /
                           1000),
@@ -11803,6 +12016,23 @@ static void serial_command(const char* line) {
   }
 }
 
+// Integer fixed-point formatting (0.2.21): float printf pulls
+// _dtoa_r, which mallocs; the router coredump of 2026-12-27
+// died inside that malloc on a corrupted heap.  These produce
+// the same strings for the magnitudes/coordinates/SNR values
+// this firmware prints, with no allocation.
+static void fmt_tenths(char* buf, size_t n, double v) {
+  long long t = llround(v * 10.0);
+  long long a = t < 0 ? -t : t;
+  std::snprintf(buf, n, "%s%lld.%lld", t < 0 ? "-" : "",
+                a / 10, a % 10);
+}
+static void fmt_snr_x4(char* buf, size_t n, int snr_x4) {
+  int a = snr_x4 < 0 ? -snr_x4 : snr_x4;
+  std::snprintf(buf, n, "%s%d.%02d", snr_x4 < 0 ? "-" : "",
+                a / 4, (a % 4) * 25);
+}
+
 static const char* reset_reason_name(esp_reset_reason_t r) {
   switch (r) {
     case ESP_RST_POWERON: return "poweron";
@@ -11847,11 +12077,11 @@ static void log_coredump_summary() {
   }
   char task[17] = "";
   std::memcpy(task, summary.exc_task, 16);
-  char bt[128] = "";
+  char bt[288] = "";
   size_t used = 0;
   uint32_t depth = summary.exc_bt_info.depth;
   if (depth > 16) depth = 16;
-  for (uint32_t i = 0; i < depth && i < 8; ++i) {
+  for (uint32_t i = 0; i < depth; ++i) {  // depth capped at 16
     int n = std::snprintf(bt + used, sizeof(bt) - used,
                           "%s%08lx", i ? "," : "",
                           (unsigned long)summary.exc_bt_info.bt[i]);
@@ -11891,6 +12121,29 @@ void setup() {
   Serial.printf("[boot] reset_reason=%d %s\n",
                 static_cast<int>(esp_reset_reason()),
                 reset_reason_name(esp_reset_reason()));
+  {
+    // Boot-loop streak (see g_safe_mode): panic/watchdog/
+    // software restarts accumulate, power-on/external resets
+    // clear.  A streak value outside a sane range means the
+    // RTC record is not ours (first boot after flashing).
+    esp_reset_reason_t reason = esp_reset_reason();
+    if (g_rtc_boot_magic != kRtcBootMagic ||
+        g_rtc_boot_streak > 100000) {
+      g_rtc_boot_magic = kRtcBootMagic;
+      g_rtc_boot_streak = 0;
+    }
+    if (reason == ESP_RST_POWERON || reason == ESP_RST_EXT ||
+        reason == ESP_RST_DEEPSLEEP || reason == ESP_RST_SDIO)
+      g_rtc_boot_streak = 0;
+    ++g_rtc_boot_streak;
+    g_boot_streak = g_rtc_boot_streak;
+    g_safe_mode = g_boot_streak >= 4;
+    g_deep_safe_mode = g_boot_streak >= 12;
+    Serial.printf("[boot] young-boot streak=%lu safe=%d "
+                  "deep_safe=%d\n",
+                  (unsigned long)g_boot_streak,
+                  g_safe_mode ? 1 : 0, g_deep_safe_mode ? 1 : 0);
+  }
   if (g_rtc_wdt_magic == kRtcWdtMagic && g_rtc_wdt_task[0]) {
     Serial.printf("[wdt] previous stale task=%s age=%lus "
                   "(RTC record)\n",
@@ -11971,6 +12224,8 @@ void setup() {
   g_log_mutex = xSemaphoreCreateMutex();
   g_ota_mutex = xSemaphoreCreateMutex();
   g_copy_mirror_mutex = xSemaphoreCreateMutex();
+  g_copy_health_mutex = xSemaphoreCreateMutex();
+  g_held_mutex = xSemaphoreCreateMutex();
   g_relay_mutex = xSemaphoreCreateMutex();
   g_testall_mutex = xSemaphoreCreateMutex();
   g_relay_inject_queue = queue_psram(16, sizeof(RxRaw));
@@ -11994,7 +12249,12 @@ void setup() {
   // Persistent sent-state (2026-12-17): restore dedup/marine/
   // weather state before tasks start so unchanged warnings do
   // not burst-resend after reboot.
-  if (g_fs_ready && LittleFS.exists("/sent_state.txt")) {
+  if (g_deep_safe_mode)
+    persist_log(LogLvl::kWarn,
+                "[boot] deep safe mode: sent-state/DM/state "
+                "restore skipped, OTA check early");
+  if (!g_deep_safe_mode && g_fs_ready &&
+      LittleFS.exists("/sent_state.txt")) {
     File sf = LittleFS.open("/sent_state.txt", "r");
     if (sf) {
       std::string text;
@@ -12030,8 +12290,10 @@ void setup() {
   }
   if (!jpeq_send::pki_init())
     Serial.println("[dm] PKI key init failed: plain DM only");
-  dm_load_state();
-  persist_restore();
+  if (!g_deep_safe_mode) {
+    dm_load_state();
+    persist_restore();
+  }
   SPI.begin(kPinSck, kPinMiso, kPinMosi, kPinNss);
 
   // Health gate only for a pending-verify OTA image.  On an
@@ -12079,11 +12341,17 @@ void setup() {
     esp_task_wdt_reconfigure(&wdt_cfg);
 
   xTaskCreatePinnedToCoreWithCaps(
-      eew_task, "eew", 8192, nullptr, kPrioEew, &g_eew_task_handle, 0,
+      eew_task, "eew", 12288, nullptr, kPrioEew, &g_eew_task_handle, 0,
       MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   xTaskCreatePinnedToCoreWithCaps(
-      sat_rx_task, "sat_rx", 6144, nullptr, kPrioSatRx, &g_sat_task_handle, 0,
+      sat_rx_task, "sat_rx", 8192, nullptr, kPrioSatRx, &g_sat_task_handle, 0,
       MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  // Stack sizes raised 2026-12-27 (0.2.21): the last health
+  // record before the panic loop showed tx=708, discord=1264,
+  // net=1984, sat=2124 free (FreeRTOS units); a PSRAM stack
+  // overflow corrupts the neighbouring PSRAM heap and surfaces
+  // later as a malloc/lock abort in another task.  PSRAM has
+  // room; internal-stack tasks (housekeep/ota) are unchanged.
   // Stacks in PSRAM for tasks that never write flash themselves
   // (a PSRAM-stack task writing flash asserts when the cache is
   // disabled): eew/sat/router/tx/dm/mqtt/discord/display.  This
@@ -12092,34 +12360,34 @@ void setup() {
   // (their flash writes are deferred to housekeep via dirty
   // flags); only housekeep keeps an internal stack.
   xTaskCreatePinnedToCoreWithCaps(
-      router_task, "router", 8192, nullptr, kPrioRouter, &g_router_task_handle, 1,
+      router_task, "router", 12288, nullptr, kPrioRouter, &g_router_task_handle, 1,
       MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   xTaskCreatePinnedToCoreWithCaps(
-      tx_task, "tx", 8192, nullptr, kPrioTx, &g_tx_task_handle, 1,
+      tx_task, "tx", 16384, nullptr, kPrioTx, &g_tx_task_handle, 1,
       MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   xTaskCreatePinnedToCoreWithCaps(
-      dm_task, "dm", 8192, nullptr, kPrioDm, &g_dm_task_handle, 1,
+      dm_task, "dm", 12288, nullptr, kPrioDm, &g_dm_task_handle, 1,
       MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   // One task per EEW WebSocket (simultaneous hold): a blocking
   // reconnect on one route must not delay the other's frames.
   xTaskCreatePinnedToCoreWithCaps(
-      ws_p2p_task, "ws_p2p", 10240, nullptr, kPrioWs,
+      ws_p2p_task, "ws_p2p", 12288, nullptr, kPrioWs,
       &g_ws_task_handle, 0, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   xTaskCreatePinnedToCoreWithCaps(
-      ws_wolfx_task, "ws_wolfx", 10240, nullptr, kPrioWs,
+      ws_wolfx_task, "ws_wolfx", 12288, nullptr, kPrioWs,
       &g_ws_wolfx_task_handle, 0,
       MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   xTaskCreatePinnedToCoreWithCaps(
-      net_task, "net", 12288, nullptr, kPrioNet, &g_net_task_handle,
+      net_task, "net", 16384, nullptr, kPrioNet, &g_net_task_handle,
       1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   xTaskCreatePinnedToCoreWithCaps(
-      mqtt_task, "mqtt", 6144, nullptr, kPrioMqtt, &g_mqtt_task_handle, 1,
+      mqtt_task, "mqtt", 8192, nullptr, kPrioMqtt, &g_mqtt_task_handle, 1,
       MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   xTaskCreatePinnedToCoreWithCaps(
-      discord_task, "discord", 8192, nullptr, kPrioDiscord, &g_discord_task_handle,
+      discord_task, "discord", 16384, nullptr, kPrioDiscord, &g_discord_task_handle,
       1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   xTaskCreatePinnedToCoreWithCaps(
-      mail_task, "mail", 8192, nullptr, kPrioNet, &g_mail_task_handle, 1,
+      mail_task, "mail", 12288, nullptr, kPrioNet, &g_mail_task_handle, 1,
       MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   // 16 KiB internal stack: at 6144 the log-export batch
   // (MailJob locals, 1776-byte housekeep_file_work frame)
