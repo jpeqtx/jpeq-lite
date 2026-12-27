@@ -66,6 +66,7 @@
 #include "vendor/jpeq_lite/cross_key.h"
 #endif
 #include "spec_from_dcr.hpp"
+#include "ops_health.hpp"
 #include "config/runtime_config.hpp"
 
 namespace jpeq_lite_integration {
@@ -1170,6 +1171,11 @@ class Pipeline {
     bool is_test = false;
     int priority = 5;
     int64_t deadline_sec = 0;
+    // Reception epoch of the first changed frame of this batch:
+    // the marine delayed-title judgement is announcement time
+    // (in the title) against reception, not against the flush
+    // 120 s later.
+    int64_t first_received_sec = 0;
     std::vector<MarinePendingGroup> groups;
     std::vector<std::string> individual_lines;
   };
@@ -1233,6 +1239,7 @@ class Pipeline {
       marine_pending_.is_test = is_test;
       marine_pending_.priority = priority;
       marine_pending_.deadline_sec = nowEpochSec + 120;
+      marine_pending_.first_received_sec = nowEpochSec;
     }
     int buffered = 0;
     for (size_t si = 0; si < specs.size(); ++si) {
@@ -1341,8 +1348,18 @@ class Pipeline {
         marine_pending_.title == last_marine_title_ &&
         nowEpochSec >= last_marine_title_sec_ &&
         nowEpochSec - last_marine_title_sec_ <= 900;
-    if (!repeat_title && !marine_pending_.title.empty())
-      lines.push_back(marine_pending_.title);
+    if (!repeat_title && !marine_pending_.title.empty()) {
+      // Delayed announcement (0.2.20, decision pending on the
+      // 30 min threshold and notation; see ops_health.hpp):
+      // the fixed title form gains " <DELAYED HH:MM>" (reception
+      // time JST) at its end.  The warning is sent regardless of
+      // age; title once and kind lines are unchanged.
+      lines.push_back(
+          marine_pending_.title +
+          jpeqlite_ops::marine_delayed_suffix(
+              marine_pending_.title,
+              marine_pending_.first_received_sec));
+    }
     for (const auto& g : marine_pending_.groups) {
       if (g.areas.empty()) continue;
       std::string line = g.prefix + ": ";

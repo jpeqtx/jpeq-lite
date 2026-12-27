@@ -457,6 +457,44 @@ int main(int argc, char** argv) {
                 marine_multi(27, 510, {{10, 400}}), kEpoch + 980) ==
             OfferResult::kSuppressedArbiter);
     }
+    // Marine delayed suffix + aggregation restart recovery
+    // (0.2.20): the announcement in these frames is 07:20 UTC
+    // = 16:20 JST; kEpoch is 14:10 JST, so a first reception at
+    // 16:51 JST is delayed and the title gains
+    // " <DELAYED 16:51>" at its end, while
+    // a prompt reception keeps the settled title shape.  The
+    // aggregated batch itself is not persisted: sent-state is
+    // applied only at flush, so after a restart during the
+    // 120 s window the repeated broadcast re-aggregates and
+    // sends once.
+    {
+      Pipeline dpipe(&dcr_dict);
+      CHECK(dpipe.offer_satellite_frame(marine(21, 700, 20, 701),
+                                        kEpoch + 9600) ==
+            OfferResult::kBuffered);
+      std::string pre_flush = dpipe.serialize_state();
+      Pipeline rpipe(&dcr_dict);
+      CHECK(rpipe.restore_state(pre_flush) >= 0);
+      CHECK(rpipe.offer_satellite_frame(marine(21, 700, 20, 702),
+                                        kEpoch + 9660) ==
+            OfferResult::kBuffered);
+      CHECK(rpipe.flush_marine(kEpoch + 9780) > 0);
+      CHECK(rpipe.last_lines().size() == 2);  // title + 1 kind
+      const std::string& dt = rpipe.last_lines()[0];
+      CHECK(dt.size() > 16 &&
+            dt.compare(dt.size() - 16, 16, " <DELAYED 16:51>") ==
+                0);
+      while (rpipe.pop()) {}
+      // Prompt reception (16:30 JST): no suffix.
+      Pipeline ppipe(&dcr_dict);
+      CHECK(ppipe.offer_satellite_frame(
+                marine(21, 701, 20, 703), kEpoch + 8400) ==
+            OfferResult::kBuffered);
+      CHECK(ppipe.flush_marine(kEpoch + 8520) > 0);
+      CHECK(ppipe.last_lines()[0].find("DELAYED") ==
+            std::string::npos);
+      while (ppipe.pop()) {}
+    }
     // Marine per-kind state (2026-12-24 fix): one region can
     // carry wind + icing + dense fog at once.  The sent-state
     // key is (region, kind category), so repeats of the whole

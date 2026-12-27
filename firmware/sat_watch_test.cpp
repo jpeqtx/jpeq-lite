@@ -12,6 +12,7 @@
 
 #include "JPEQLITE/src/sat_frame_route.hpp"
 #include "JPEQLITE/src/sat_link_watch.hpp"
+#include "JPEQLITE/src/sat_entry_stats.hpp"
 #include "JPEQLITE/src/alive_watch.hpp"
 #include "dcr_link.hpp"
 
@@ -365,6 +366,136 @@ static void test_sat_queue_full_policy() {
   CHECK(kept_urgent == 20);
 }
 
+static void test_entry_stats() {
+  using jpeqlite_sat::load_relaxed;
+  jpeqlite_sat::SatEntryStats st;
+  // Normal marine MT43.
+  { FrameBuilder b(43); b.frame.svid=56; b.put(14,3,1).put(17,4,14);
+    st.note_frame(b.frame); }
+  // Training MT43 (Rc=7): counted as training, not anomaly.
+  { FrameBuilder b(43); b.frame.svid=57; b.put(14,3,7).put(17,4,1);
+    st.note_frame(b.frame); }
+  // Rc=0 MT43: anomaly, still counted as received (fail open).
+  { FrameBuilder b(43); b.frame.svid=57; b.put(14,3,0).put(17,4,3);
+    st.note_frame(b.frame); }
+  // Unknown Dc: anomaly.
+  { FrameBuilder b(43); b.frame.svid=58; b.put(14,3,1).put(17,4,13);
+    st.note_frame(b.frame); }
+  // Null MT44 vs real L-ALERT vs MT44 test marker.
+  { FrameBuilder b(44); b.frame.svid=56;
+    b.put(24,2,0).put(26,9,111).put(35,5,0).put(40,7,0);
+    st.note_frame(b.frame); }
+  { FrameBuilder b(44); b.frame.svid=56;
+    b.put(24,2,1).put(26,9,111).put(35,5,1).put(40,7,74).put(214,6,1);
+    st.note_frame(b.frame); }
+  { FrameBuilder b(44); b.frame.svid=61;
+    b.put(24,2,0).put(26,9,111).put(35,5,2).put(40,7,74).put(214,6,1);
+    st.note_frame(b.frame); }
+  { FrameBuilder b(63); b.frame.svid=56; st.note_frame(b.frame); }
+  { FrameBuilder b(43); b.frame.mt=50; b.frame.svid=56;
+    st.note_frame(b.frame); }
+  CHECK(load_relaxed(st.rx_mt43) == 4);
+  CHECK(load_relaxed(st.rx_mt44) == 3);
+  CHECK(load_relaxed(st.rx_mt63_null) == 1);
+  CHECK(load_relaxed(st.rx_other_mt) == 1);
+  CHECK(load_relaxed(st.null_mt44) == 1);
+  CHECK(load_relaxed(st.training_test) == 2);
+  CHECK(load_relaxed(st.classification_anomaly) == 2);
+  CHECK(st.last_svid.load() == 56);
+  CHECK(st.last_mt.load() == 50);
+}
+
+static void test_receiver_state() {
+  using namespace jpeqlite_sat;
+  ReceiverFields f;
+  CHECK(!parse_receiver_fields(">> [spresense] alive why=boot", f));
+  CHECK(parse_receiver_fields(
+      ">> [spresense] alive2 gnss=on sat=3 l1s=0 fix=0 sv=none", f));
+  CHECK(f.gnss_started == 1 && f.sat_tracked == 3 &&
+        f.l1s_tracked == 0);
+  CHECK(parse_receiver_fields(
+      ">> [spresense] alive7 sel=0,0,0 selm=7 sd=0/0@0", f));
+  CHECK(f.sel_mask == 7);
+  // Garbled splice values do not plant absurd state.
+  ReceiverFields g;
+  CHECK(!parse_receiver_fields("alive2 gnss=onx sat=99999 l1s=99", g) ||
+        g.sat_tracked == -1);
+  CHECK(g.sat_tracked == -1 && g.l1s_tracked == -1);
+  // Tracking wins regardless of heartbeat age.
+  CHECK(classify_receiver_state(true, 5000, false, 0, f) ==
+        ReceiverState::kTracking);
+  // No heartbeat proof: receiver not detected.
+  CHECK(classify_receiver_state(false, 0, false, 0, f) ==
+        ReceiverState::kNoReceiverProof);
+  CHECK(classify_receiver_state(true, 600000, true, 181000, f) ==
+        ReceiverState::kNoReceiverProof);
+  // Detected, L1S count zero: alive but no satellite.
+  CHECK(classify_receiver_state(false, 0, true, 10000, f) ==
+        ReceiverState::kAliveNoSatellite);
+  // Detected, L1S tracked, frames stale: different fault.
+  f.l1s_tracked = 2;
+  CHECK(classify_receiver_state(true, 600000, true, 10000, f) ==
+        ReceiverState::kAliveFrameStale);
+  // GNSS start failure is its own state.
+  f.gnss_started = 0;
+  CHECK(classify_receiver_state(false, 0, true, 10000, f) ==
+        ReceiverState::kAliveGnssError);
+  CHECK(std::string(receiver_state_name(
+            ReceiverState::kNoReceiverProof)) ==
+        "receiver-not-detected");
+  CHECK(std::string(receiver_state_name(
+            ReceiverState::kAliveNoSatellite)) ==
+        "receiver-alive-no-satellite");
+}
+
+// SPRESENSE v1.9 alive11/alive12 (2026-12-27): the two added
+// lines parse into ReceiverFields without disturbing the
+// existing alive..alive10 fields, and garbled lists are
+// rejected rather than planted.
+static void test_alive11_alive12() {
+  using namespace jpeqlite_sat;
+  ReceiverFields f;
+  CHECK(is_spresense_housekeeping(
+      ">> [spresense] alive11 gps=9 l1ca=2 l1s=1 oth=3 used=11 "
+      "cnmax=45 cnmean=33"));
+  CHECK(parse_receiver_fields(
+      ">> [spresense] alive11 gps=9 l1ca=2 l1s=1 oth=3 used=11 "
+      "cnmax=45 cnmean=33",
+      f));
+  CHECK(f.gps_count == 9 && f.l1ca_count == 2 &&
+        f.l1s_tracked == 1 && f.oth_count == 3 &&
+        f.used_count == 11 && f.cn_max_dbhz == 45 &&
+        f.cn_mean_dbhz == 33);
+  CHECK(parse_receiver_fields(
+      ">> [spresense] alive12 l1s_el=61:42,62:35 "
+      "l1ca_cn=193:44,194:41",
+      f));
+  CHECK(std::string(f.l1s_el) == "61:42,62:35");
+  CHECK(std::string(f.l1ca_cn) == "193:44,194:41");
+  // alive12 must not overwrite the alive11 l1ca count.
+  CHECK(f.l1ca_count == 2);
+  // Empty lists arrive as "none".
+  CHECK(parse_receiver_fields(
+      ">> [spresense] alive12 l1s_el=none l1ca_cn=none", f));
+  CHECK(std::string(f.l1s_el) == "none");
+  CHECK(std::string(f.l1ca_cn) == "none");
+  // Garbled/spliced values keep the previous state.
+  ReceiverFields g;
+  g.cn_max_dbhz = 40;
+  std::strcpy(g.l1s_el, "61:42");
+  parse_receiver_fields(
+      ">> [spresense] alive11 gps=999 cnmax=999 cnmean=-5", g);
+  CHECK(g.gps_count == -1 && g.cn_max_dbhz == 40 &&
+        g.cn_mean_dbhz == -1);
+  parse_receiver_fields(
+      ">> [spresense] alive12 l1s_el=61;42 l1ca_cn=xyz", g);
+  CHECK(std::string(g.l1s_el) == "61:42");
+  CHECK(g.l1ca_cn[0] == '\0');
+  // A fragment with its head eaten still counts as housekeeping.
+  CHECK(contains_housekeeping_fragment("alive11 gps=9"));
+  CHECK(contains_housekeeping_fragment("alive12 l1s_el=none"));
+}
+
 int main() {
   test_assembler();
   test_watch();
@@ -374,6 +505,9 @@ int main() {
   test_mixed_line_rescue();
   test_alive_watch();
   test_sat_queue_full_policy();
+  test_entry_stats();
+  test_receiver_state();
+  test_alive11_alive12();
   std::printf("sat_watch_test: %d checks, %d failures\n", g_checks,
               g_failures);
   return g_failures ? 1 : 0;

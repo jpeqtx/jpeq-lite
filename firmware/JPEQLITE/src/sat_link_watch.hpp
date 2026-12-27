@@ -283,8 +283,8 @@ inline bool contains_housekeeping_fragment(const char* line) {
   if (line == nullptr) return false;
   if (std::strstr(line, "[spresense]") != nullptr) return true;
   // Heartbeat tokens: "alive why=..." plus the numbered
-  // continuation lines alive2..alive10 (alive10 added by
-  // DcReportMonitorAllUart.ino v1.8).  A fragment whose head
+  // continuation lines alive2..alive12 (alive10 added by
+  // DcReportMonitorAllUart.ino v1.8, alive11/alive12 by v1.9).  A fragment whose head
   // was eaten by line mixing may start mid-token, so accept
   // "alive" followed by a digit, or by " why=" / a space at
   // a word boundary -- not "alive" inside other words.
@@ -333,5 +333,157 @@ class SatLogGate {
   uint32_t suppressed_ = 0;
   uint32_t last_suppressed_ = 0;
 };
+
+// ----------------------------------------------------------------
+// Receiver state separation (2026-12-25, 0.2.19): "the receiver
+// itself is not detected" and "the receiver is detected but no
+// satellite is visible" were the same silence in the log.  The
+// SPRESENSE heartbeat already carries gnss=on/err, the tracked
+// L1S count and the selection mask (selm: bit0 GPS, bit1
+// QZ_L1CA, bit2 QZ_L1S); parse those fields instead of
+// discarding them, and classify from frame age + heartbeat age.
+struct ReceiverFields {
+  int gnss_started = -1;  // -1 unknown, 0 err, 1 on
+  int l1s_tracked = -1;   // -1 unknown, else tracked L1S count
+  int sat_tracked = -1;
+  int sel_mask = -1;
+  // SPRESENSE v1.9 alive11/alive12 (2026-12-27): signal/tracking
+  // breakdown so a reception blank can be told apart as signal
+  // shortage vs tracking selection.  -1 = not yet received.
+  int gps_count = -1;
+  int l1ca_count = -1;
+  int oth_count = -1;
+  int used_count = -1;
+  int cn_max_dbhz = -1;
+  int cn_mean_dbhz = -1;
+  // alive12 lists, kept verbatim (fixed-size, no allocation):
+  // "61:42,62:35" or "none"; empty until first alive12.
+  char l1s_el[64] = "";
+  char l1ca_cn[96] = "";
+};
+
+// Parse the fields present in one housekeeping line into `out`
+// (absent fields keep their previous value).  Returns true when
+// at least one field was found.  Values are sanity-bounded so a
+// spliced/garbled line cannot plant an absurd state.
+inline bool parse_receiver_fields(const char* line,
+                                  ReceiverFields& out) {
+  if (line == nullptr) return false;
+  bool found = false;
+  auto parse_int_after = [&](const char* key, int lo, int hi,
+                             int& dst) {
+    const char* p = std::strstr(line, key);
+    if (p == nullptr) return;
+    p += std::strlen(key);
+    bool neg = false;
+    if (*p == '-') { neg = true; ++p; }
+    if (*p < '0' || *p > '9') return;
+    long v = 0;
+    while (*p >= '0' && *p <= '9') {
+      v = v * 10 + (*p - '0');
+      if (v > 100000) return;  // garbled splice, not a field
+      ++p;
+    }
+    if (neg) v = -v;
+    if (v < lo || v > hi) return;
+    dst = static_cast<int>(v);
+    found = true;
+  };
+  const char* gnss_on = std::strstr(line, "gnss=on");
+  if (gnss_on != nullptr &&
+      (gnss_on[7] == ' ' || gnss_on[7] == '\0')) {
+    out.gnss_started = 1;
+    found = true;
+  } else if (std::strstr(line, "gnss=err") != nullptr) {
+    out.gnss_started = 0;
+    found = true;
+  }
+  parse_int_after(" l1s=", 0, 16, out.l1s_tracked);
+  parse_int_after(" sat=", 0, 64, out.sat_tracked);
+  parse_int_after(" selm=", 0, 7, out.sel_mask);
+  // alive11: gps/l1ca/l1s/oth/used counts and C/N0 max/mean.
+  // " l1ca=" does not match alive12's " l1ca_cn=" (the '=' is
+  // part of the key), so the two lines stay separate.
+  parse_int_after(" gps=", 0, 64, out.gps_count);
+  parse_int_after(" l1ca=", 0, 64, out.l1ca_count);
+  parse_int_after(" oth=", 0, 64, out.oth_count);
+  parse_int_after(" used=", 0, 64, out.used_count);
+  parse_int_after(" cnmax=", 0, 80, out.cn_max_dbhz);
+  parse_int_after(" cnmean=", 0, 80, out.cn_mean_dbhz);
+  // alive12 lists: copy the token verbatim after validating its
+  // charset (digits, ':' and ',' separators, or "none"), bounded
+  // by the fixed buffers; a garbled splice leaves the old value.
+  auto parse_list_after = [&](const char* key, char* dst,
+                              size_t cap) {
+    const char* p = std::strstr(line, key);
+    if (p == nullptr) return;
+    p += std::strlen(key);
+    size_t n = 0;
+    while (p[n] != '\0' && p[n] != ' ') ++n;
+    if (n == 0 || n >= cap) return;
+    bool ok = true;
+    if (!(n == 4 && std::strncmp(p, "none", 4) == 0)) {
+      for (size_t i = 0; i < n; ++i) {
+        char c = p[i];
+        if (!((c >= '0' && c <= '9') || c == ':' || c == ','))
+          ok = false;
+      }
+      // Shape: at least one "<svid>:<value>" pair.
+      if (std::strchr(p, ':') == nullptr ||
+          std::strchr(p, ':') >= p + n)
+        ok = false;
+    }
+    if (!ok) return;
+    std::memcpy(dst, p, n);
+    dst[n] = '\0';
+    found = true;
+  };
+  parse_list_after(" l1s_el=", out.l1s_el, sizeof(out.l1s_el));
+  parse_list_after(" l1ca_cn=", out.l1ca_cn, sizeof(out.l1ca_cn));
+  return found;
+}
+
+enum class ReceiverState {
+  kTracking,               // frames arriving
+  kAliveNoSatellite,       // receiver detected, no L1S satellite
+  kAliveFrameStale,        // receiver detected, L1S tracked, no frame
+  kAliveGnssError,         // receiver detected, GNSS start failed
+  kNoReceiverProof,        // no heartbeat: receiver not detected
+};
+
+inline const char* receiver_state_name(ReceiverState s) {
+  switch (s) {
+    case ReceiverState::kTracking: return "tracking";
+    case ReceiverState::kAliveNoSatellite:
+      return "receiver-alive-no-satellite";
+    case ReceiverState::kAliveFrameStale:
+      return "receiver-alive-frame-stale";
+    case ReceiverState::kAliveGnssError:
+      return "receiver-alive-gnss-error";
+    case ReceiverState::kNoReceiverProof:
+      return "receiver-not-detected";
+  }
+  return "?";
+}
+
+// frame_fresh_ms: frames arrive every few seconds while
+// tracking, so 30 s matches the silence threshold.
+// heartbeat_fresh_ms: heartbeat period is 60 s; three missed
+// beats mean the receiver proof itself is gone.
+inline ReceiverState classify_receiver_state(
+    bool have_frame, uint32_t frame_age_ms, bool have_heartbeat,
+    uint32_t heartbeat_age_ms, const ReceiverFields& fields,
+    uint32_t frame_fresh_ms = 30000,
+    uint32_t heartbeat_fresh_ms = 180000) {
+  if (have_frame && frame_age_ms <= frame_fresh_ms)
+    return ReceiverState::kTracking;
+  if (!have_heartbeat || heartbeat_age_ms > heartbeat_fresh_ms)
+    return ReceiverState::kNoReceiverProof;
+  if (fields.gnss_started == 0)
+    return ReceiverState::kAliveGnssError;
+  if (!have_frame || fields.l1s_tracked == 0)
+    return ReceiverState::kAliveNoSatellite;
+  return ReceiverState::kAliveFrameStale;
+}
 
 }  // namespace jpeqlite_sat

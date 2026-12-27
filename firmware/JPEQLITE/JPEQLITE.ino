@@ -107,7 +107,9 @@
 #include "src/pipeline.hpp"
 #include "src/sat_frame_route.hpp"
 #include "src/sat_link_watch.hpp"
+#include "src/sat_entry_stats.hpp"
 #include "src/alive_watch.hpp"
+#include "src/ops_health.hpp"
 #include "src/test_all.hpp"
 #include "src/send/discord_payload.hpp"
 #include "src/send/latency.hpp"
@@ -144,6 +146,11 @@
 #include "src/log/log_store.hpp"
 #include "src/log/log_http.hpp"
 #include "src/schedule/memorial_data.hpp"
+// Forward declarations for types defined later in this sketch:
+// the Arduino prototype generator emits prototypes for functions
+// taking these types before their definitions.
+struct PsramBody;
+struct MailJob;
 // Channel name/key: public, hardcode approved by YNGMT 2026-12-13.
 // Key changed EQ== -> AQ== 2026-12-14: JPEQLITE+EQ== hashes to
 // 0x08, the same as LongFast+AQ==, so receivers could not tell the
@@ -264,6 +271,26 @@
 #define JPEQLITE_FW_MINOR 2
 #endif
 #ifndef JPEQLITE_FW_PATCH
+// 20: [[SCH_TX]] Discord/MQTT judged by recorded copy outcomes;
+//     panic material in the health record (heap/max block/task
+//     stack high-water/TLS count/last processing kind);
+//     bad_alloc containment at the fetch-render, weather-diff,
+//     Discord/MQTT enqueue, mail/OTA/housekeep entrances;
+//     restart survival for held startup messages, tornado
+//     stages and queued Discord/MQTT copies (marine aggregation
+//     already recovers by re-reception); watchdog stale task
+//     recorded for after the reboot; non-emergency TLS
+//     serialisation (Discord holds the slot, fetch waits, mail
+//     defers to the next cycle under heap pressure, OTA check
+//     defers while Discord copies wait); tornado/weather cycle
+//     decision lines; marine delayed title suffix (30 min /
+//     notation decision pending, see ops_health.hpp); satellite
+//     receiver state transition lines (2026-12-27).
+// 19: satellite entry counters split by class, receiver
+//     state separation (not detected vs alive/no satellite),
+//     non-emergency-only pacing horizon, allocation-churn
+//     removal on the LoRa/Discord/MQTT/satellite queue paths
+//     (2026-12-25).
 // 18: EEW routes never yield to non-EEW TLS failures; Discord
 //     emergency rank, tsunami interrupt, startup send-side
 //     seeding, Wolfx silence check, wider satellite urgent
@@ -275,7 +302,7 @@
 // manifest (2026-12-22), and the manifest version space is
 // shared, so the firmware patch skips it to avoid any
 // already-applied comparison swallowing this build.
-#define JPEQLITE_FW_PATCH 18
+#define JPEQLITE_FW_PATCH 20
 #endif
 #define JPEQLITE_STR2(x) #x
 #define JPEQLITE_STR(x) JPEQLITE_STR2(x)
@@ -547,6 +574,19 @@ static bool fetch_degraded() {
 static TaskHandle_t g_ws_task_handle = nullptr;  // P2PQuake WS
 static TaskHandle_t g_ws_wolfx_task_handle = nullptr;
 static TaskHandle_t g_net_task_handle = nullptr;
+// Task handles for the health record's stack high-water marks
+// (0.2.20 panic material).  Filled at creation in setup().
+static TaskHandle_t g_eew_task_handle = nullptr;
+static TaskHandle_t g_sat_task_handle = nullptr;
+static TaskHandle_t g_router_task_handle = nullptr;
+static TaskHandle_t g_tx_task_handle = nullptr;
+static TaskHandle_t g_dm_task_handle = nullptr;
+static TaskHandle_t g_mqtt_task_handle = nullptr;
+static TaskHandle_t g_discord_task_handle = nullptr;
+static TaskHandle_t g_mail_task_handle = nullptr;
+static TaskHandle_t g_housekeep_task_handle = nullptr;
+static TaskHandle_t g_ota_task_handle = nullptr;
+static TaskHandle_t g_display_task_handle = nullptr;
 static volatile bool g_dm_save_dirty = false;
 static volatile bool g_persist_dirty = false;
 static volatile bool g_nodeinfo_request = false;  // serial "nodeinfo"
@@ -676,6 +716,107 @@ static volatile uint32_t g_relay_queue_depth = 0;
 static volatile bool g_relay_enabled_snapshot = true;
 static volatile uint32_t g_alive_tx = 0, g_alive_mqtt = 0,
                          g_alive_discord = 0, g_alive_sat = 0;
+// ---- 0.2.20 operational health -------------------------------------
+// Copy-path outcome records for the [[SCH_TX]] judgement
+// (src/ops_health.hpp): success/failure/drop with emergency
+// copies counted first, fixed-size ring, no allocation.  Writers
+// are the TX task (enqueue drops), the Discord/MQTT tasks
+// (post/publish outcomes); the reader is housekeep
+// (build_test_message / health record).  A spinlock guards the
+// short updates; judgement works on a snapshot copy.
+static jpeqlite_ops::CopyHealth g_discord_health, g_mqtt_health;
+static portMUX_TYPE g_copy_health_mux = portMUX_INITIALIZER_UNLOCKED;
+static void copy_health_queued(jpeqlite_ops::CopyHealth& h,
+                               bool emergency) {
+  portENTER_CRITICAL(&g_copy_health_mux);
+  h.note_queued(millis(), emergency);
+  portEXIT_CRITICAL(&g_copy_health_mux);
+}
+static void copy_health_dequeued(jpeqlite_ops::CopyHealth& h) {
+  portENTER_CRITICAL(&g_copy_health_mux);
+  h.note_dequeued();
+  portEXIT_CRITICAL(&g_copy_health_mux);
+}
+static void copy_health_outcome(jpeqlite_ops::CopyHealth& h,
+                                jpeqlite_ops::CopyOutcome outcome,
+                                bool emergency) {
+  portENTER_CRITICAL(&g_copy_health_mux);
+  h.note_outcome(outcome, emergency, millis());
+  portEXIT_CRITICAL(&g_copy_health_mux);
+}
+static jpeqlite_ops::CopyHealth copy_health_snapshot(
+    const jpeqlite_ops::CopyHealth& h) {
+  portENTER_CRITICAL(&g_copy_health_mux);
+  jpeqlite_ops::CopyHealth copy = h;
+  portEXIT_CRITICAL(&g_copy_health_mux);
+  return copy;
+}
+// Queued-copy mirrors, persisted in state_store so a reboot does
+// not lose Discord/MQTT copies whose LoRa chunk already went
+// out.  Updated on enqueue/evict/dequeue; housekeep snapshots
+// them into the persisted state.  Guarded by their own mutex
+// (created in setup; before that only setup touches them).
+static std::vector<jpeq_lite::state_store::DiscordCopyPersist>
+    g_discord_mirror;
+static std::vector<jpeq_lite::state_store::MqttCopyPersist>
+    g_mqtt_mirror;
+static SemaphoreHandle_t g_copy_mirror_mutex = nullptr;
+static void mark_persist_dirty();  // defined with persist_save()
+// Non-emergency TLS slot holders (health record TLS count and
+// the fetch-vs-Discord serialisation).  The EEW WebSockets are
+// never counted as deferrable; they stay up regardless.
+static volatile bool g_discord_tls_active = false;
+static volatile bool g_mail_tls_active = false;
+static volatile bool g_ota_tls_active = false;
+// Last processing kind, for the panic-material health record:
+// a fixed code + stamp, written by whichever task starts a unit
+// of work, read by housekeep.  No allocation, no string race.
+enum ProcessingKind : uint8_t {
+  kProcNone = 0, kProcSatEew, kProcSatRouter, kProcWsP2p,
+  kProcWsWolfx, kProcFetchWeather, kProcFetchTornado,
+  kProcFetchOther, kProcDiscord, kProcMqtt, kProcMail, kProcOta,
+  kProcHousekeep, kProcTx, kProcDm, kProcSchedule,
+};
+static volatile uint8_t g_last_processing = kProcNone;
+static volatile uint32_t g_last_processing_ms = 0;
+static void note_processing(uint8_t kind) {
+  g_last_processing = kind;
+  g_last_processing_ms = millis();
+}
+static const char* processing_name(uint8_t kind) {
+  switch (kind) {
+    case kProcSatEew: return "sat-eew";
+    case kProcSatRouter: return "sat-router";
+    case kProcWsP2p: return "ws-p2p";
+    case kProcWsWolfx: return "ws-wolfx";
+    case kProcFetchWeather: return "fetch-weather";
+    case kProcFetchTornado: return "fetch-tornado";
+    case kProcFetchOther: return "fetch-other";
+    case kProcDiscord: return "discord";
+    case kProcMqtt: return "mqtt";
+    case kProcMail: return "mail";
+    case kProcOta: return "ota";
+    case kProcHousekeep: return "housekeep";
+    case kProcTx: return "tx";
+    case kProcDm: return "dm";
+    case kProcSchedule: return "schedule";
+    default: return "none";
+  }
+}
+// Messages held during the startup suppression window (weather/
+// volcano/river), the tornado stage record, and the weather
+// cycle decision accounting.  Defined here (not with the weather
+// cycle) because persist_save/restore below serialise them.
+static std::vector<jpeq_lite::NetMessage> g_suppressed_pending;
+static jpeqlite_ops::TornadoStages g_tornado_stages;
+static jpeqlite_ops::CycleStats g_weather_cycle_stats;
+// Watchdog stale record in RTC memory: survives the watchdog
+// panic reboot (not a power loss; the state_store copy covers
+// that), written by housekeep when a task first goes stale.
+static RTC_DATA_ATTR uint32_t g_rtc_wdt_magic = 0;
+static RTC_DATA_ATTR char g_rtc_wdt_task[16] = "";
+static RTC_DATA_ATTR uint32_t g_rtc_wdt_age_sec = 0;
+static constexpr uint32_t kRtcWdtMagic = 0x4A514C54u;  // "JQLT"
 static volatile uint32_t g_held_chunks = 0;
 static uint64_t g_last_tx_ms = 0;
 // EEW-active deadline (millis): set for kEewActiveWindowMs from
@@ -832,6 +973,51 @@ static void heap_guard_wait(bool urgent, uint32_t cap_ms,
                   where, (unsigned long)(millis() - start),
                   (unsigned long)ESP.getFreeHeap(),
                   (unsigned long)ESP.getMaxAllocHeap());
+}
+
+// Heap-tight test shared by the non-emergency TLS decisions
+// (mail next-cycle deferral, OTA check deferral, detail retry):
+// the same thresholds as heap_guard_wait, without the wait.
+static bool heap_tight_now() {
+  return jpeq_fetch::heapGuardShouldDefer(
+      false, g_ws_p2p_up && g_ws_wolfx_up, ESP.getFreeHeap(),
+      ESP.getMaxAllocHeap(), g_tls_reserve_size, 0, 1);
+}
+
+// std::bad_alloc containment (0.2.20 audit).  Entrances that
+// allocate outside the satellite offer path -- fetch rendering,
+// weather diff, Discord/MQTT enqueue, mail/OTA/housekeep file
+// work, WS dispatch, TX/DM handling -- run through here so an
+// allocation failure counts and logs the kind of work dropped
+// instead of aborting the task.  Callers must not hold a mutex
+// across the wrapped call unless the wrapped code releases it
+// on every path (the EEW/pipeline/dm wrappers below do); a
+// dropped unit is logged with its kind so a missing telegram
+// is explainable, and re-reception/next-cycle recovery is noted
+// at each call site.
+static volatile uint32_t g_alloc_contained = 0;
+template <typename Fn>
+static bool run_contained(const char* kind, Fn&& fn);
+template <typename Fn>
+static bool run_contained(const char* kind, Fn&& fn) {
+  try {
+    fn();
+    return true;
+  } catch (const std::bad_alloc&) {
+    ++g_alloc_contained;
+    Serial.printf("[alloc] contained kind=%s heap=%lu max=%lu "
+                  "count=%lu\n",
+                  kind, (unsigned long)ESP.getFreeHeap(),
+                  (unsigned long)ESP.getMaxAllocHeap(),
+                  (unsigned long)g_alloc_contained);
+    persist_logf(LogLvl::kWarn,
+                 "[alloc] contained kind=%s heap=%lu max=%lu "
+                 "count=%lu; unit dropped, task continues",
+                 kind, (unsigned long)ESP.getFreeHeap(),
+                 (unsigned long)ESP.getMaxAllocHeap(),
+                 (unsigned long)g_alloc_contained);
+    return false;
+  }
 }
 
 // Per-telegram trace (2026-12-14): fetch -> queue -> send times
@@ -1655,6 +1841,72 @@ class Sx1262 {
 };
 static Sx1262 g_radio;
 
+// ---- queued-copy mirrors (0.2.20 restart survival) ----------------------
+// The mirrors track exactly what sits in the Discord/MQTT queues
+// so housekeep can persist them; on boot they are re-queued.
+// Matching on removal is by content (oldest match), which is the
+// queue order for identical copies.  Every change marks the
+// persisted state dirty; housekeep writes it within a second
+// (not during EEW handling), so a panic in that second can still
+// lose a just-queued copy -- recorded here, not hidden.
+struct CopyMirrorLock {
+  bool held = false;
+  CopyMirrorLock() {
+    if (g_copy_mirror_mutex &&
+        xSemaphoreTake(g_copy_mirror_mutex, pdMS_TO_TICKS(100)) ==
+            pdTRUE)
+      held = true;
+  }
+  ~CopyMirrorLock() {
+    if (held) xSemaphoreGive(g_copy_mirror_mutex);
+  }
+};
+static void discord_mirror_add(const char* text, bool urgent) {
+  CopyMirrorLock lock;
+  if (g_discord_mirror.size() <
+      jpeq_lite::state_store::kMaxDiscordCopies)
+    g_discord_mirror.push_back({urgent, text});
+  mark_persist_dirty();
+}
+static void discord_mirror_remove(const char* text, bool urgent) {
+  CopyMirrorLock lock;
+  for (auto it = g_discord_mirror.begin();
+       it != g_discord_mirror.end(); ++it)
+    if (it->urgent == urgent && it->text == text) {
+      g_discord_mirror.erase(it);
+      break;
+    }
+  mark_persist_dirty();
+}
+static void mqtt_mirror_add(int prio, const char* topic,
+                            const uint8_t* data, std::size_t len,
+                            bool front = false) {
+  CopyMirrorLock lock;
+  jpeq_lite::state_store::MqttCopyPersist copy;
+  copy.priority = prio;
+  copy.topic = topic;
+  copy.data.assign(data, data + len);
+  if (front)
+    g_mqtt_mirror.insert(g_mqtt_mirror.begin(), std::move(copy));
+  else if (g_mqtt_mirror.size() <
+           jpeq_lite::state_store::kMaxMqttCopies)
+    g_mqtt_mirror.push_back(std::move(copy));
+  mark_persist_dirty();
+}
+static void mqtt_mirror_remove(int prio, const char* topic,
+                               const uint8_t* data, std::size_t len) {
+  CopyMirrorLock lock;
+  for (auto it = g_mqtt_mirror.begin(); it != g_mqtt_mirror.end();
+       ++it)
+    if (it->priority == prio && it->topic == topic &&
+        it->data.size() == len &&
+        std::memcmp(it->data.data(), data, len) == 0) {
+      g_mqtt_mirror.erase(it);
+      break;
+    }
+  mark_persist_dirty();
+}
+
 // ---- MQTT uplink task ---------------------------------------------------
 // Bounded envelope queue; the TX task only enqueues (never waits on
 // the broker), so MQTT failure cannot delay LoRa.  Reconnect with
@@ -1671,11 +1923,17 @@ struct MqttJob {
 };
 static QueueHandle_t g_mqtt_queue = nullptr;
 
-static bool mqtt_enqueue(const std::vector<uint8_t>& envelope, int prio,
-                         const std::string& topic = "") {
+static bool mqtt_enqueue_inner(const std::vector<uint8_t>& envelope,
+                               int prio,
+                               const std::string& topic) {
   if (!cfg_snapshot().use_mqtt) return false;  // USE_MQTT
   if (!JPEQ_MQTT_HOST[0] || envelope.size() > sizeof(MqttJob::data)) {
-    if (JPEQ_MQTT_HOST[0]) ++g_send.mqtt_drop;
+    if (JPEQ_MQTT_HOST[0]) {
+      ++g_send.mqtt_drop;
+      copy_health_outcome(g_mqtt_health,
+                          jpeqlite_ops::CopyOutcome::kDrop,
+                          prio <= 3);
+    }
     return false;
   }
   MqttJob job;
@@ -1685,12 +1943,22 @@ static bool mqtt_enqueue(const std::vector<uint8_t>& envelope, int prio,
                 topic.empty() ? g_send.mqtt_topic.c_str()
                               : topic.c_str());
   std::memcpy(job.data, envelope.data(), envelope.size());
-  if (xQueueSend(g_mqtt_queue, &job, 0) == pdTRUE) return true;
+  if (xQueueSend(g_mqtt_queue, &job, 0) == pdTRUE) {
+    copy_health_queued(g_mqtt_health, prio <= 3);
+    mqtt_mirror_add(prio, job.topic, job.data, job.len);
+    return true;
+  }
   if (prio <= 3) {  // J/L, EEW, tsunami copy: evict and retry
     // Drain and pick the oldest non-urgent copy to sacrifice;
     // an emergency copy is never dropped while a routine copy
     // waits (evict_index_for_urgent, routing.hpp).
-    std::vector<MqttJob> held;
+    // Retained drain buffer (0.2.19): mqtt_enqueue runs only
+    // in the TX task (send_chunk / relay_tx_due), so one
+    // retained buffer needs no lock and no per-overflow
+    // allocation or job copies through a growing vector.
+    static std::vector<MqttJob> held;
+    held.clear();
+    if (held.capacity() < 8) held.reserve(8);
     MqttJob tmp;
     while (held.size() < 8 &&
            xQueueReceive(g_mqtt_queue, &tmp, 0) == pdTRUE)
@@ -1701,6 +1969,12 @@ static bool mqtt_enqueue(const std::vector<uint8_t>& envelope, int prio,
       int victim = jpeq_send::evict_index_for_urgent(prios,
                                                      held.size());
       ++g_send.mqtt_drop;
+      copy_health_dequeued(g_mqtt_health);
+      copy_health_outcome(g_mqtt_health,
+                          jpeqlite_ops::CopyOutcome::kDrop,
+                          held[victim].prio <= 3);
+      mqtt_mirror_remove(held[victim].prio, held[victim].topic,
+                         held[victim].data, held[victim].len);
       persist_logf(LogLvl::kWarn,
                    "[mqtt] queue full: evicted prio=%d copy for "
                    "urgent prio=%d (drops=%lu)",
@@ -1709,15 +1983,38 @@ static bool mqtt_enqueue(const std::vector<uint8_t>& envelope, int prio,
       for (size_t i = 0; i < held.size(); ++i)
         if (static_cast<int>(i) != victim)
           xQueueSend(g_mqtt_queue, &held[i], 0);
-      if (xQueueSend(g_mqtt_queue, &job, 0) == pdTRUE) return true;
+      if (xQueueSend(g_mqtt_queue, &job, 0) == pdTRUE) {
+        copy_health_queued(g_mqtt_health, prio <= 3);
+        mqtt_mirror_add(prio, job.topic, job.data, job.len);
+        return true;
+      }
     }
   }
   ++g_send.mqtt_drop;
+  copy_health_outcome(g_mqtt_health,
+                      jpeqlite_ops::CopyOutcome::kDrop, prio <= 3);
   persist_logf(LogLvl::kWarn,
                "[mqtt] queue full: dropped prio=%d copy "
                "(drops=%lu)",
                prio, (unsigned long)g_send.mqtt_drop);
   return false;
+}
+
+// Enqueue entrance containment: an allocation failure here drops
+// this MQTT copy only (recorded), never the LoRa chunk or the
+// TX task.
+static bool mqtt_enqueue(const std::vector<uint8_t>& envelope, int prio,
+                         const std::string& topic = "") {
+  bool queued = false;
+  if (!run_contained("mqtt-enqueue", [&] {
+        queued = mqtt_enqueue_inner(envelope, prio, topic);
+      })) {
+    ++g_send.mqtt_drop;
+    copy_health_outcome(g_mqtt_health,
+                        jpeqlite_ops::CopyOutcome::kDrop, prio <= 3);
+    return false;
+  }
+  return queued;
 }
 
 static void mqtt_task(void*) {
@@ -1824,16 +2121,33 @@ static void mqtt_task(void*) {
     }
     MqttJob job;
     if (xQueueReceive(g_mqtt_queue, &job, pdMS_TO_TICKS(100)) == pdTRUE) {
-      auto pub = jpeq_send::mqtt_publish(
-          job.topic[0] ? job.topic : g_send.mqtt_topic, job.data,
-          job.len);
-      if (client->write(pub.data(), pub.size()) == pub.size()) {
+      note_processing(kProcMqtt);
+      // The mirror entry leaves when the copy is taken; a failed
+      // write re-queues it at the front and re-adds the mirror.
+      mqtt_mirror_remove(job.prio, job.topic, job.data, job.len);
+      std::vector<uint8_t> pub;
+      bool built = run_contained("mqtt-publish-build", [&] {
+        pub = jpeq_send::mqtt_publish(
+            job.topic[0] ? job.topic : g_send.mqtt_topic, job.data,
+            job.len);
+      });
+      if (built &&
+          client->write(pub.data(), pub.size()) == pub.size()) {
         ++g_send.mqtt_pub;
+        copy_health_dequeued(g_mqtt_health);
+        copy_health_outcome(g_mqtt_health,
+                            jpeqlite_ops::CopyOutcome::kSuccess,
+                            job.prio <= 3);
         last_io_ms = millis();
       } else {
         // Partial write possible; requeue at front (same packet_id,
         // receivers dedup) and reconnect.
         xQueueSendToFront(g_mqtt_queue, &job, 0);
+        mqtt_mirror_add(job.prio, job.topic, job.data, job.len,
+                        true);
+        copy_health_outcome(g_mqtt_health,
+                            jpeqlite_ops::CopyOutcome::kFailure,
+                            job.prio <= 3);
         connected = false;
         g_send.mqtt_up = false;
         client->stop();
@@ -1878,9 +2192,9 @@ static QueueHandle_t g_discord_queue = nullptr;
 // DROP reasons are returned for the [tx] log so a missing
 // Discord copy is explainable: disabled / no-webhook / dedup /
 // queue-full (2026-12-22 audit; was a bare DROP).
-static bool discord_enqueue(const std::string& text, bool urgent,
-                            bool skip_dedup = false,
-                            const char** drop_reason = nullptr) {
+static bool discord_enqueue_inner(const std::string& text, bool urgent,
+                                  bool skip_dedup,
+                                  const char** drop_reason) {
   auto drop = [&](const char* why) {
     if (drop_reason) *drop_reason = why;
     return false;
@@ -1911,18 +2225,30 @@ static bool discord_enqueue(const std::string& text, bool urgent,
     // copies are urgent does the oldest urgent copy go
     // (evict_index_for_urgent).  The evicted copy is logged
     // with its head so a missing Discord line is explainable.
-    std::vector<DiscordJob> held;
+    // Retained drain buffer (0.2.19): discord_enqueue runs
+    // only in the TX task.  Queue depth is 2; the old drain
+    // bound of 4 copied 2 KiB jobs through a growing vector
+    // on every urgent eviction.
+    static std::vector<DiscordJob> held;
+    held.clear();
+    if (held.capacity() < 2) held.reserve(2);
     DiscordJob tmp;
-    while (held.size() < 4 &&
+    while (held.size() < 2 &&
            xQueueReceive(g_discord_queue, &tmp, 0) == pdTRUE)
       held.push_back(tmp);
     if (!held.empty()) {
-      int prios[4];
+      int prios[2];
       for (size_t i = 0; i < held.size(); ++i)
         prios[i] = held[i].urgent ? 1 : 7;
       int victim = jpeq_send::evict_index_for_urgent(prios,
                                                      held.size());
       ++g_send.discord_drop;
+      copy_health_dequeued(g_discord_health);
+      copy_health_outcome(g_discord_health,
+                          jpeqlite_ops::CopyOutcome::kDrop,
+                          held[victim].urgent != 0);
+      discord_mirror_remove(held[victim].text,
+                            held[victim].urgent != 0);
       char head[81];
       std::snprintf(head, sizeof(head), "%.80s", held[victim].text);
       for (char* c = head; *c; ++c)
@@ -1942,8 +2268,12 @@ static bool discord_enqueue(const std::string& text, bool urgent,
   }
   if (!queued) {
     ++g_send.discord_drop;
+    copy_health_outcome(g_discord_health,
+                        jpeqlite_ops::CopyOutcome::kDrop, urgent);
     return drop("queue-full");
   }
+  copy_health_queued(g_discord_health, urgent);
+  discord_mirror_add(job.text, urgent);
   // Dedup is recorded only once actually queued: recording
   // before the queue send marked a dropped copy as sent and
   // suppressed its repeat (2026-12-22 audit).
@@ -1953,6 +2283,30 @@ static bool discord_enqueue(const std::string& text, bool urgent,
   }
   if (drop_reason) *drop_reason = "";
   return true;
+}
+
+// Enqueue entrance containment: an allocation failure here drops
+// this Discord copy only (recorded with its urgency), never the
+// LoRa chunk that follows it in send_chunk or the TX task.
+// Disabled/no-webhook/dedup drops are not outcome failures: they
+// are configuration or duplicate suppression, judged separately
+// in build_test_message.
+static bool discord_enqueue(const std::string& text, bool urgent,
+                            bool skip_dedup = false,
+                            const char** drop_reason = nullptr) {
+  bool queued = false;
+  if (!run_contained("discord-enqueue", [&] {
+        queued =
+            discord_enqueue_inner(text, urgent, skip_dedup,
+                                  drop_reason);
+      })) {
+    ++g_send.discord_drop;
+    copy_health_outcome(g_discord_health,
+                        jpeqlite_ops::CopyOutcome::kDrop, urgent);
+    if (drop_reason) *drop_reason = "alloc";
+    return false;
+  }
+  return queued;
 }
 
 // One Discord job's connection, reused across its chunks so a
@@ -2095,8 +2449,14 @@ static void discord_task(void*) {
     if (xQueueReceive(g_discord_queue, &job, pdMS_TO_TICKS(500)) !=
         pdTRUE)
       continue;
+    note_processing(kProcDiscord);
+    discord_mirror_remove(job.text, job.urgent != 0);
     if (!url.ok || WiFi.status() != WL_CONNECTED) {
       ++g_send.discord_drop;
+      copy_health_dequeued(g_discord_health);
+      copy_health_outcome(g_discord_health,
+                          jpeqlite_ops::CopyOutcome::kDrop,
+                          job.urgent != 0);
       const char* why = !url.ok ? "webhook-invalid" : "wifi-down";
       Serial.printf("[discord] dropped reason=%s\n", why);
       persist_logf(LogLvl::kWarn, "[discord] dropped reason=%s",
@@ -2107,7 +2467,25 @@ static void discord_task(void*) {
     // rather than failing a third-context handshake and
     // closing the fetch sessions; urgent copies never wait.
     if (url.tls) heap_guard_wait(job.urgent != 0, 20000, "discord");
-    auto chunks = jpeq_send::discord_split(job.text);
+    // Hold the non-emergency TLS slot for the whole post: fetch
+    // waits (bounded, EEW-abandoning) instead of handshaking a
+    // third context next to this one, and the fetch sessions are
+    // closed before the Discord handshake inside
+    // discord_post_once.  Emergency copies never wait for the
+    // slot; they take it.
+    if (url.tls) g_discord_tls_active = true;
+    std::vector<std::string> chunks;
+    if (!run_contained("discord-split", [&] {
+          chunks = jpeq_send::discord_split(job.text);
+        })) {
+      g_discord_tls_active = false;
+      ++g_send.discord_drop;
+      copy_health_dequeued(g_discord_health);
+      copy_health_outcome(g_discord_health,
+                          jpeqlite_ops::CopyOutcome::kDrop,
+                          job.urgent != 0);
+      continue;
+    }
     bool all_ok = true;
     const char* fail_reason = "";
     int fail_detail = 0;
@@ -2117,8 +2495,15 @@ static void discord_task(void*) {
       int attempts = job.urgent ? 2 : 1;  // urgent retries once
       bool ok = false;
       for (int a = 0; a < attempts && !ok; ++a) {
-        ok = discord_post_once(session, url, chunks[i],
-                               &fail_reason, &fail_detail);
+        // Post entrance containment: allocation failure in the
+        // body/head/response buffers fails this chunk (recorded
+        // below), never the Discord task.
+        ok = false;
+        run_contained("discord-post", [&] {
+          ok = discord_post_once(session, url, chunks[i],
+                                 &fail_reason, &fail_detail);
+        });
+        if (!ok && fail_reason[0] == '\0') fail_reason = "alloc";
         if (!ok && a + 1 < attempts) vTaskDelay(pdMS_TO_TICKS(1000));
       }
       if (!ok) {
@@ -2128,7 +2513,14 @@ static void discord_task(void*) {
       if (i + 1 < chunks.size()) vTaskDelay(pdMS_TO_TICKS(1000));
     }
     session.close();
+    g_discord_tls_active = false;
     if (all_ok) ++g_send.discord_ok; else ++g_send.discord_fail;
+    copy_health_dequeued(g_discord_health);
+    copy_health_outcome(
+        g_discord_health,
+        all_ok ? jpeqlite_ops::CopyOutcome::kSuccess
+               : jpeqlite_ops::CopyOutcome::kFailure,
+        job.urgent != 0);
     Serial.printf("[discord] POST %s chunks=%lu heap=%lu\n", all_ok ? "ok" : "FAILED", (unsigned long)chunks.size(), (unsigned long)ESP.getFreeHeap());
     if (all_ok) {
       persist_logf(LogLvl::kInfo, "[discord] POST ok chunks=%lu",
@@ -2624,6 +3016,13 @@ static bool relay_tx_due() {
 
 static void tx_task(void*) {
   std::vector<TxHeld> held;
+  held.reserve(64);
+  // Retained pick view (0.2.19 panic audit): building this
+  // vector fresh on every 5 ms TX loop slice while pacing
+  // held a normal chunk meant ~1600 allocations per 8 s
+  // pacing interval, in the send path, for a read-only view.
+  std::vector<jpeq_send::HeldChunk> held_view;
+  held_view.reserve(64);
   uint64_t held_seq = 0;
   uint64_t next_allowed_ms = 0;
   // Python v3.6 case 2: own NodeInfo (with public key) first at
@@ -2643,7 +3042,8 @@ static void tx_task(void*) {
       while (g_relay_inject_queue &&
              xQueueReceive(g_relay_inject_queue, &injected, 0) ==
                  pdTRUE)
-        relay_on_rx(injected, true);  // relaytest: log all decisions
+        run_contained("relay-inject",
+                      [&] { relay_on_rx(injected, true); });
     }
     // pacetest start/stop requests (serial).  The scheduler lives
     // here in the TX task; see pace_test.hpp for the contract.
@@ -2744,16 +3144,27 @@ static void tx_task(void*) {
       g_testall_stop_requested = false;
     testall_progress_log();
     if (!held.empty()) {
-      std::vector<jpeq_send::HeldChunk> view;
+      held_view.clear();
       for (const auto& h : held)
-        view.push_back({h.item.priority, h.seq, h.item.interrupt});
-      int pick = jpeq_send::pick_next(view.data(), view.size(), millis(),
+        held_view.push_back(
+            {h.item.priority, h.seq, h.item.interrupt});
+      int pick = jpeq_send::pick_next(held_view.data(),
+                                      held_view.size(), millis(),
                                       next_allowed_ms);
       if (pick >= 0) {
         TxHeld chunk = std::move(held[pick]);
         held.erase(held.begin() + pick);
         g_held_chunks = held.size();
-        bool chunk_ok = send_chunk(chunk);
+        bool chunk_ok = false;
+        note_processing(kProcTx);
+        if (!run_contained("tx-chunk", [&] {
+              chunk_ok = send_chunk(chunk);
+            })) {
+          persist_logf(LogLvl::kWarn,
+                       "[alloc] tx chunk dropped prio=%d "
+                       "kind=tx-chunk reason=alloc",
+                       chunk.item.priority);
+        }
         // Network (ported JPEQ) path flows as-is, but a
         // dictionary-unknown word in it is recorded and mailed
         // for dictionary correction (2026-12-17, YNGMT).
@@ -2779,14 +3190,16 @@ static void tx_task(void*) {
         }
         testall_progress_log();
         next_allowed_ms =
-            millis() + jpeq_send::pacing_ms(
-                           static_cast<int>(chunk.item.kind),
-                           chunk.item.chunk_index + 1 >=
-                               chunk.item.chunk_count,
-                           static_cast<uint32_t>(
-                               cfg_snapshot().tx_pacing_normal_ms),
-                           static_cast<uint32_t>(
-                               cfg_snapshot().tx_pacing_urgent_ms));
+            millis() +
+            jpeq_send::pacing_after_chunk(
+                chunk.item.interrupt,
+                static_cast<int>(chunk.item.kind),
+                chunk.item.chunk_index + 1 >=
+                    chunk.item.chunk_count,
+                static_cast<uint32_t>(
+                    cfg_snapshot().tx_pacing_normal_ms),
+                static_cast<uint32_t>(
+                    cfg_snapshot().tx_pacing_urgent_ms));
         continue;
       }
     }
@@ -3356,11 +3769,8 @@ static void dm_handle_routing(uint32_t from, uint32_t request_id,
                 entry.dm_key ? "PKI" : "plain", entry.target.c_str());
 }
 
-static void dm_task(void*) {
-  RxRaw raw;
-  for (;;) {
-    if (xQueueReceive(g_rx_queue, &raw, pdMS_TO_TICKS(1000)) != pdTRUE)
-      continue;
+static void dm_packet_run(RxRaw& raw) {
+    note_processing(kProcDm);
     ++g_lora_rx;
     bool sender_key_known = false;
     // Own channel first, primary second: Routing ACKs for PKI DM
@@ -3387,7 +3797,7 @@ static void dm_task(void*) {
           return jpeq_send::pki_decrypt(h, p, n, key->data());
         });
     uint32_t from = rx.header.from;
-    if (from == g_send.mesh.from_node) continue;  // own echo
+    if (from == g_send.mesh.from_node) return;  // own echo
     double now_sec = static_cast<double>(now_epoch_sec());
     // Undecryptable: only packets addressed to us are actionable.
     // A PKI DM from a sender whose key we lack (first contact)
@@ -3400,7 +3810,7 @@ static void dm_task(void*) {
         rx.kind == jpeq_send::RxKind::kNotForUs ||
         rx.kind == jpeq_send::RxKind::kMalformed) {
       ++g_lora_rx_bad;
-      if (!rx.is_dm_to_us) continue;
+      if (!rx.is_dm_to_us) return;
       ++g_dm_undecryptable;
       auto action = g_dm_rx_policy.on_undecryptable(
           true, rx.header.channel_hash, rx.header.want_ack(), from,
@@ -3461,7 +3871,7 @@ static void dm_task(void*) {
                        "nodeinfo-req",
                        jpeq_send::nodeinfo_request_direct_channel());
       }
-      continue;
+      return;
     }
     // Addressed to another node: NodeInfo is still learned
     // (promiscuous, as stock firmware), everything else is not
@@ -3471,7 +3881,7 @@ static void dm_task(void*) {
     bool broadcast = rx.header.to == 0xFFFFFFFFu;
     if (!to_us && !broadcast &&
         rx.data.portnum != jpeq_send::kPortNodeInfo)
-      continue;
+      return;
     if (rx.data.portnum == jpeq_send::kPortNodeInfo) {
       auto info = jpeq_send::parse_nodeinfo(rx.data.payload.data(),
                                             rx.data.payload.size());
@@ -3527,24 +3937,24 @@ static void dm_task(void*) {
                        jpeq_send::build_data_routing_ack(rx.header.id),
                        false, "ack",
                        jpeq_send::ack_direct_channel(rx.channel_index));
-      continue;
+      return;
     }
     if (rx.data.portnum == jpeq_send::kPortRouting) {
-      if (!to_us) continue;
+      if (!to_us) return;
       auto err = jpeq_send::parse_routing_error(
           rx.data.payload.data(), rx.data.payload.size());
       if (err && rx.data.request_id)
         dm_handle_routing(from, rx.data.request_id, *err);
-      continue;
+      return;
     }
-    if (rx.data.portnum != jpeq_send::kPortText) continue;
+    if (rx.data.portnum != jpeq_send::kPortText) return;
     std::string text(rx.data.payload.begin(), rx.data.payload.end());
     Serial.printf("[rx %s %s id=%08lx rssi=%d snr=%.2f] %s\n",
                   to_us ? "DM" : "CH",
                   jpeq_send::node_id_string(from).c_str(),
                   (unsigned long)rx.header.id, (int)raw.rssi,
                   raw.snr_x4 / 4.0, text.c_str());
-    if (!to_us) continue;  // channel text is never answered
+    if (!to_us) return;  // channel text is never answered
     ++g_dm_rx;
     // wantAck DM -> Routing ACK back (Meshtastic behaviour; the
     // requester's node retransmits until ACKed).  Sent even for
@@ -3560,6 +3970,16 @@ static void dm_task(void*) {
     dm_handle_text(text, from, rx.header.id, rx.sender_public_key,
                    rx.kind == jpeq_send::RxKind::kPki ? "lora-pki"
                                                       : "lora-plain");
+}
+
+static void dm_task(void*) {
+  RxRaw raw;
+  for (;;) {
+    if (xQueueReceive(g_rx_queue, &raw, pdMS_TO_TICKS(1000)) != pdTRUE)
+      continue;
+    // Entrance containment: allocation failure handling one
+    // packet drops that packet (logged), never the DM task.
+    run_contained("dm-packet", [&] { dm_packet_run(raw); });
   }
 }
 
@@ -3575,6 +3995,21 @@ static void dm_task(void*) {
 // the log about it).  Logic + host tests: src/sat_link_watch.hpp,
 // firmware/sat_watch_test.cpp.
 static jpeqlite_sat::SatSilenceWatch g_sat_watch;
+// Entry classification counters + last receiver heartbeat
+// fields (0.2.19): fixed-size, string built on demand only
+// (serial satstat / health line), nothing posted to LoRa.
+static jpeqlite_sat::SatEntryStats g_sat_stats;
+static jpeqlite_sat::ReceiverFields g_receiver_fields;
+// SPRESENSE v1.9 alive11/alive12 reception stamps (0 = never),
+// so satstat/health can show how fresh the signal breakdown is.
+static volatile uint32_t g_alive11_ms = 0, g_alive12_ms = 0;
+static jpeqlite_sat::ReceiverState receiver_state_now() {
+  uint32_t now = millis();
+  return jpeqlite_sat::classify_receiver_state(
+      g_sat_watch.have_frame(), g_sat_watch.frame_age_ms(now),
+      g_sat_watch.have_housekeeping(),
+      g_sat_watch.housekeeping_age_ms(now), g_receiver_fields);
+}
 
 static void route_sat_line(const char* line, uint64_t t0_us) {
   // UART line mixing resync (2026-12-22 audit): a $QZQSM frame
@@ -3588,8 +4023,10 @@ static void route_sat_line(const char* line, uint64_t t0_us) {
     size_t n = jpeqlite_sat::extract_qzqsm_sentence(
         line, rescued, sizeof(rescued));
     if (n > 0 && std::strcmp(rescued, line) != 0) {
-      if (jpeqlite_sat::contains_housekeeping_fragment(line))
+      if (jpeqlite_sat::contains_housekeeping_fragment(line)) {
         g_sat_watch.on_housekeeping(millis());
+        jpeqlite_sat::parse_receiver_fields(line, g_receiver_fields);
+      }
       static jpeqlite_sat::SatLogGate rescue_gate;
       if (rescue_gate.should_log(millis())) {
         char msg[160];
@@ -3614,6 +4051,12 @@ static void route_sat_line(const char* line, uint64_t t0_us) {
     // minute with the suppressed count (alive lines arrive
     // ~10/minute and flooded the log).
     g_sat_watch.on_housekeeping(millis());
+    g_sat_stats.housekeeping.fetch_add(1, std::memory_order_relaxed);
+    jpeqlite_sat::parse_receiver_fields(line, g_receiver_fields);
+    if (std::strstr(line, "alive11") != nullptr)
+      g_alive11_ms = millis();
+    if (std::strstr(line, "alive12") != nullptr)
+      g_alive12_ms = millis();
     static jpeqlite_sat::SatLogGate hk_gate;
     if (hk_gate.should_log(millis())) {
       char msg[160];
@@ -3626,6 +4069,7 @@ static void route_sat_line(const char* line, uint64_t t0_us) {
   }
   dcr::Frame frame;
   if (!dcr::parseLine(line, frame)) {
+    g_sat_stats.rejected_line.fetch_add(1, std::memory_order_relaxed);
     // Record what was rejected (length + sanitized head) so a
     // non-$QZQSM housekeeping line, a malformed $QZQSM, and UART
     // garbage can be told apart from the log alone
@@ -3681,6 +4125,7 @@ static void route_sat_line(const char* line, uint64_t t0_us) {
     }
   }
   g_sat_watch.on_frame(millis());
+  g_sat_stats.note_frame(frame);
   if (frame.mt == 63) {
     // MT63 null frame: the L1S link heartbeat.  It proves the
     // receiver is tracking; it carries no report, so it must not
@@ -3710,16 +4155,21 @@ static void route_sat_line(const char* line, uint64_t t0_us) {
                   dcr::decodeMt44(frame.raw, m) ? m.a3 : -1);
   } else
     std::snprintf(kind, sizeof(kind), "MT%d", frame.mt);
-  static uint32_t sat_drop_normal = 0, sat_evict_normal = 0,
-                  sat_evict_urgent = 0, sat_overflow = 0;
+  // Queue drop/eviction counts live in g_sat_stats (0.2.19)
+  // so satstat shows them next to the entry classes.
   auto queue_full = [](QueueHandle_t q, int depth) {
     return q && uxQueueMessagesWaiting(q) >=
                     static_cast<UBaseType_t>(depth);
   };
   using jpeqlite_sat::SatQueueAction;
   if (!item.urgent) {
-    if (xQueueSend(g_router_queue, &item, 0) != pdTRUE) {
-      ++sat_drop_normal;
+    if (xQueueSend(g_router_queue, &item, 0) == pdTRUE) {
+      g_sat_stats.queued_normal.fetch_add(1,
+                                          std::memory_order_relaxed);
+    } else {
+      uint32_t sat_drop_normal = g_sat_stats.drop_normal_full.fetch_add(
+                                     1, std::memory_order_relaxed) +
+                                 1;
       char msg[128];
       std::snprintf(msg, sizeof(msg),
                     "satellite normal queue full, dropped %s "
@@ -3729,7 +4179,10 @@ static void route_sat_line(const char* line, uint64_t t0_us) {
     }
     return;
   }
-  if (xQueueSend(g_eew_queue, &item, 0) == pdTRUE) return;
+  if (xQueueSend(g_eew_queue, &item, 0) == pdTRUE) {
+    g_sat_stats.queued_urgent.fetch_add(1, std::memory_order_relaxed);
+    return;
+  }
   // Urgent queue full (24): the incoming EEW/J-L frame is kept.
   // It overflows into the normal queue, evicting the oldest
   // normal frame when that queue is full too; only when the
@@ -3737,7 +4190,17 @@ static void route_sat_line(const char* line, uint64_t t0_us) {
   // does the oldest urgent frame go (sat_queue_action).
   bool normal_full = queue_full(
       g_router_queue, jpeqlite_sat::kSatNormalQueueDepth);
-  std::vector<SatLine> held;
+  // Retained drain buffer (0.2.19 panic audit): this path
+  // allocated a fresh vector and copied up to 16 SatLines on
+  // every urgent overflow, in the satellite RX task, exactly
+  // when queues were full.  route_sat_line runs only in
+  // sat_rx_task, so one retained buffer needs no lock; its
+  // capacity is reserved once and reused.
+  static std::vector<SatLine> held;
+  held.clear();
+  if (held.capacity() <
+      static_cast<size_t>(jpeqlite_sat::kSatNormalQueueDepth))
+    held.reserve(jpeqlite_sat::kSatNormalQueueDepth);
   if (normal_full) {
     SatLine tmp;
     while (held.size() <
@@ -3763,7 +4226,10 @@ static void route_sat_line(const char* line, uint64_t t0_us) {
     // Restore any drained frames first (the stale-full case
     // above), then the incoming urgent frame behind them.
     for (const auto& h : held) xQueueSend(g_router_queue, &h, 0);
-    ++sat_overflow;
+    uint32_t sat_overflow =
+        g_sat_stats.overflow_urgent.fetch_add(
+            1, std::memory_order_relaxed) +
+        1;
     if (xQueueSend(g_router_queue, &item, 0) == pdTRUE) {
       char msg[160];
       std::snprintf(msg, sizeof(msg),
@@ -3778,8 +4244,14 @@ static void route_sat_line(const char* line, uint64_t t0_us) {
   if (action == SatQueueAction::kEvictNormalOverflow) {
     size_t victim = 0;
     while (victim < held.size() && held[victim].urgent) ++victim;
-    ++sat_evict_normal;
-    ++sat_overflow;
+    uint32_t sat_evict_normal =
+        g_sat_stats.evict_normal.fetch_add(
+            1, std::memory_order_relaxed) +
+        1;
+    uint32_t sat_overflow =
+        g_sat_stats.overflow_urgent.fetch_add(
+            1, std::memory_order_relaxed) +
+        1;
     char msg[192];
     std::snprintf(msg, sizeof(msg),
                   "satellite queues full, evicted oldest normal "
@@ -3797,7 +4269,10 @@ static void route_sat_line(const char* line, uint64_t t0_us) {
   // queue, drop the oldest urgent frame, keep the newest.
   for (const auto& h : held) xQueueSend(g_router_queue, &h, 0);
   SatLine evicted;
-  ++sat_evict_urgent;
+  uint32_t sat_evict_urgent =
+      g_sat_stats.evict_urgent.fetch_add(1,
+                                         std::memory_order_relaxed) +
+      1;
   if (xQueueReceive(g_eew_queue, &evicted, 0) == pdTRUE)
     xQueueSend(g_eew_queue, &item, 0);
   char msg[192];
@@ -3825,7 +4300,12 @@ static void sat_rx_task(void*) {
       uint64_t t0 = now_us();  // receive complete (latency T0)
       if (n > 0) {
         buf[n] = '\0';
-        route_sat_line(buf, t0);
+        try {
+          route_sat_line(buf, t0);
+        } catch (const std::bad_alloc&) {
+          g_sat_stats.alloc_fail.fetch_add(
+              1, std::memory_order_relaxed);
+        }
       }
     }
 #if DCR_UART_ENABLE
@@ -3843,8 +4323,14 @@ static void sat_rx_task(void*) {
         int c = Serial1.read();
         if (c < 0) break;
         g_sat_watch.on_uart_byte(millis());
-        if (assembler.feed(c))
-          route_sat_line(assembler.line(), now_us());
+        if (assembler.feed(c)) {
+          try {
+            route_sat_line(assembler.line(), now_us());
+          } catch (const std::bad_alloc&) {
+            g_sat_stats.alloc_fail.fetch_add(
+                1, std::memory_order_relaxed);
+          }
+        }
       }
       // Silence supervision: log it, ask the receiver for its
       // status on GPIO43 TX (wired all along, never written
@@ -3854,11 +4340,13 @@ static void sat_rx_task(void*) {
       uint32_t now_ms = millis();
       uint32_t actions = g_sat_watch.poll(now_ms);
       if (actions & jpeqlite_sat::SatSilenceWatch::kLogSilence) {
-        char msg[160];
+        char msg[224];
         std::snprintf(
             msg, sizeof(msg),
-            "satellite silence frame_age=%lus uart_age=%lus "
-            "have_frame=%d hk_age=%lus garbage=%lu overlong=%lu",
+            "satellite silence state=%s frame_age=%lus "
+            "uart_age=%lus have_frame=%d hk_age=%lus "
+            "gnss=%d l1s=%d selm=%d garbage=%lu overlong=%lu",
+            jpeqlite_sat::receiver_state_name(receiver_state_now()),
             static_cast<unsigned long>(
                 g_sat_watch.frame_age_ms(now_ms) / 1000),
             static_cast<unsigned long>(
@@ -3868,6 +4356,8 @@ static void sat_rx_task(void*) {
                 g_sat_watch.have_housekeeping()
                     ? g_sat_watch.housekeeping_age_ms(now_ms) / 1000
                     : 999999),
+            g_receiver_fields.gnss_started,
+            g_receiver_fields.l1s_tracked, g_receiver_fields.sel_mask,
             static_cast<unsigned long>(assembler.garbage_bytes()),
             static_cast<unsigned long>(assembler.overlong_lines()));
         log_line(jpeqlite::LogLevel::kWarn, 26, msg);
@@ -3879,10 +4369,24 @@ static void sat_rx_task(void*) {
                  "SPRESENSE (GPIO43 TX)");
       }
       if (actions & jpeqlite_sat::SatSilenceWatch::kResetUart) {
-        Serial1.end();
-        Serial1.begin(115200, SERIAL_8N1, 44, 43);
-        log_line(jpeqlite::LogLevel::kWarn, 28,
-                 "satellite silence: Serial1 re-initialised");
+        // Reception separation (0.2.19): re-initialising the
+        // local UART can eat bytes that arrive during the
+        // reset.  Only do it when the wire itself has also
+        // been silent; bytes arriving without a valid frame
+        // are a receiver/sky state (see receiver_state_now),
+        // not a wedged local UART, and reception continues
+        // untouched in that case.
+        if (g_sat_watch.uart_age_ms(now_ms) >= 30000) {
+          Serial1.end();
+          Serial1.begin(115200, SERIAL_8N1, 44, 43);
+          log_line(jpeqlite::LogLevel::kWarn, 28,
+                   "satellite silence: Serial1 re-initialised "
+                   "(wire silent too)");
+        } else {
+          log_line(jpeqlite::LogLevel::kWarn, 28,
+                   "satellite silence: Serial1 reset skipped, "
+                   "UART bytes still arriving");
+        }
       }
     }
 #endif
@@ -3955,6 +4459,41 @@ static void offer_frame_locked(const SatLine& item) {
     xSemaphoreGive(g_pipeline_mutex);
   } else {
     return;
+  }
+  {
+    using R = jpeq_lite_integration::OfferResult;
+    auto& st = g_sat_stats;
+    switch (result) {
+      case R::kQueued:
+        st.offer_queued.fetch_add(1, std::memory_order_relaxed);
+        break;
+      case R::kSuppressedExactDup:
+        st.offer_duplicate.fetch_add(1, std::memory_order_relaxed);
+        break;
+      case R::kSuppressedArbiter:
+        st.offer_suppressed.fetch_add(1, std::memory_order_relaxed);
+        break;
+      case R::kBuffered:
+        st.offer_buffered.fetch_add(1, std::memory_order_relaxed);
+        break;
+      case R::kNothingQueued:
+        st.offer_nothing.fetch_add(1, std::memory_order_relaxed);
+        break;
+      case R::kUnknownCategory:
+      case R::kBadFrame:
+        st.offer_unknown.fetch_add(1, std::memory_order_relaxed);
+        break;
+      case R::kBelowThreshold:
+        st.offer_below_threshold.fetch_add(1,
+                                           std::memory_order_relaxed);
+        break;
+      case R::kDisabled:
+        st.offer_disabled.fetch_add(1, std::memory_order_relaxed);
+        break;
+      case R::kHeartbeat:
+      case R::kEmpty:
+        break;  // counted at entry (mt63 / null MT44)
+    }
   }
   if (frame.kind != dcr::FrameKind::kHeartbeat) {
     std::vector<std::string> lines;
@@ -4083,8 +4622,22 @@ static void eew_task(void*) {
   SatLine item;
   for (;;) {
     if (xQueueReceive(g_eew_queue, &item, portMAX_DELAY) == pdTRUE) {
+      note_processing(kProcSatEew);
       mark_eew_active();  // 30 s window, same form as network EEW
-      offer_frame_locked(item);
+      try {
+        offer_frame_locked(item);
+      } catch (const std::bad_alloc&) {
+        // Post-offer bookkeeping (line copies, unknown-word
+        // check, display note) allocates outside the pipeline
+        // offer's own containment.  An uncaught bad_alloc
+        // aborts the task; contain it, count it, keep
+        // receiving.  The telegram itself already queued or
+        // was already judged before this point.
+        g_sat_stats.alloc_fail.fetch_add(1,
+                                         std::memory_order_relaxed);
+        Serial.println("[sat] eew offer bookkeeping: allocation "
+                       "failure contained");
+      }
     }
   }
 }
@@ -4094,10 +4647,18 @@ static void router_task(void*) {
   for (;;) {
     if (xQueueReceive(g_router_queue, &item, pdMS_TO_TICKS(1000)) ==
         pdTRUE) {
+      note_processing(kProcSatRouter);
       // An urgent frame here is urgent-queue overflow kept
       // instead of dropped; it gets the same EEW-active window.
       if (item.urgent) mark_eew_active();
-      offer_frame_locked(item);
+      try {
+        offer_frame_locked(item);
+      } catch (const std::bad_alloc&) {
+        g_sat_stats.alloc_fail.fetch_add(1,
+                                         std::memory_order_relaxed);
+        Serial.println("[sat] router offer bookkeeping: "
+                       "allocation failure contained");
+      }
     }
     // Marine aggregation (2026-12-24): the held Dc14 batch is
     // due 120 s after its first frame; this 1 s tick sends it.
@@ -4122,6 +4683,8 @@ static void router_task(void*) {
       }
       xSemaphoreGive(g_pipeline_mutex);
       if (queued > 0) {
+        g_sat_stats.marine_flush_queued.fetch_add(
+            static_cast<uint32_t>(queued), std::memory_order_relaxed);
         persist_logf(LogLvl::kInfo,
                      "[marine] aggregated batch queued lines=%lu "
                      "router_stack_hwm=%lu %s",
@@ -4206,7 +4769,19 @@ static int offer_net_message(const jpeq_lite::NetMessage& msg) {
   jpeq_lite_integration::OfferResult r =
       jpeq_lite_integration::OfferResult::kNothingQueued;
   if (xSemaphoreTake(g_pipeline_mutex, portMAX_DELAY) == pdTRUE) {
-    r = g_pipeline->offer_network_message(msg, now_epoch_sec());
+    try {
+      r = g_pipeline->offer_network_message(msg, now_epoch_sec());
+    } catch (const std::bad_alloc&) {
+      xSemaphoreGive(g_pipeline_mutex);
+      ++g_alloc_contained;
+      persist_logf(LogLvl::kWarn,
+                   "[alloc] contained kind=net-offer dc=%d "
+                   "heap=%lu; message dropped, next cycle/"
+                   "re-reception recovers where the source "
+                   "repeats",
+                   msg.dc, (unsigned long)ESP.getFreeHeap());
+      return 0;
+    }
     tg_id = g_pipeline->last_tg_id();
     queued = r == jpeq_lite_integration::OfferResult::kQueued ? 1 : 0;
     xSemaphoreGive(g_pipeline_mutex);
@@ -4292,6 +4867,57 @@ static void persist_save_locked() {
     st.tsunami.issue_epoch = g_tsunami_tracker.issue_epoch();
     xSemaphoreGive(g_dm_mutex);
   }
+  // 0.2.20 restart survival.  Judgement per kind:
+  //  * held startup messages: tracker sent-snapshots are already
+  //    recorded, so re-reception does not recover them --
+  //    persisted here and re-held at boot.
+  //  * tornado stages: a repeat under a new feed id would
+  //    resend -- persisted.
+  //  * queued Discord/MQTT copies: the LoRa chunk already went
+  //    out -- queue mirrors persisted and re-queued at boot.
+  //  * aggregating marine batch: NOT persisted; sent state is
+  //    applied only at flush, so the repeated broadcast is
+  //    re-offered after reboot (pipeline.hpp) -- re-reception
+  //    recovery, unchanged.
+  for (const auto& [key, stage] : g_tornado_stages.entries())
+    st.tornado_stages.push_back({key, stage});
+  for (const auto& msg : g_suppressed_pending) {
+    HeldMessagePersist h;
+    h.dc = msg.dc;
+    h.is_test = msg.is_test;
+    h.is_update = msg.is_update;
+    h.clear_subjects = msg.cross.clear_subjects;
+    h.force_emit = msg.cross.force_emit;
+    h.source_tag = msg.source_tag;
+    h.subject_key = msg.subject_key;
+    h.content_key = msg.content_key;
+    bool fits = msg.lines.size() <= kMaxHeldLines &&
+                msg.cross.facets.size() <= kMaxHeldFacets;
+    for (const auto& line : msg.lines) {
+      if (line.text.size() > kMaxHeldTextBytes) fits = false;
+      h.lines.push_back({line.priority, line.text});
+    }
+    for (const auto& facet : msg.cross.facets) {
+      if (facet.subject.size() > kMaxHeldKeyBytes ||
+          facet.name.size() > kMaxHeldKeyBytes ||
+          facet.value.size() > kMaxHeldKeyBytes)
+        fits = false;
+      h.facets.push_back({facet.subject, facet.name, facet.value});
+    }
+    if (fits && st.held_messages.size() < kMaxHeldMessages)
+      st.held_messages.push_back(std::move(h));
+    else
+      Serial.println("[state] held message over persist caps; "
+                     "kept in RAM only");
+  }
+  {
+    CopyMirrorLock lock;
+    st.discord_copies = g_discord_mirror;
+    st.mqtt_copies = g_mqtt_mirror;
+  }
+  st.wdt_stale_task = g_persist.wdt_stale_task;
+  st.wdt_stale_age_sec = g_persist.wdt_stale_age_sec;
+  st.wdt_stale_epoch = g_persist.wdt_stale_epoch;
   if (!saveToLittleFs(st))
     Serial.println("[state] persist save failed");
 }
@@ -4310,7 +4936,8 @@ static void persist_save_now() {
 // flash write itself runs in housekeep (internal stack).  A
 // PSRAM-stack task writing flash asserts when the cache is
 // disabled, so no other task may call persist_save_now().
-static void persist_save() { g_persist_dirty = true; }
+static void mark_persist_dirty() { g_persist_dirty = true; }
+static void persist_save() { mark_persist_dirty(); }
 
 static bool g_restored_weather = false;
 // Restore persisted state into trackers (seed form: no broadcast).
@@ -4323,6 +4950,81 @@ static void persist_restore() {
                   loaded.error_message.c_str());
   g_persist = loaded.state;
   g_processed_ids.load(g_persist.processed_hashes);
+  // 0.2.20 restart survival (see persist_save_locked): tornado
+  // stages, held startup messages (re-held; net_task flushes
+  // them when the startup window ends, exactly as if no reboot
+  // had intervened), and queued copies (re-queued into the
+  // Discord/MQTT queues and mirrors; the workers start after
+  // setup, so nothing posts before WiFi is up -- the Discord
+  // worker drops with a recorded reason if WiFi is still down,
+  // as it does for any queued copy).
+  {
+    std::vector<std::pair<std::string, int>> stages;
+    for (const auto& t : g_persist.tornado_stages)
+      stages.push_back({t.key, t.stage});
+    g_tornado_stages.restore(stages);
+    for (const auto& h : g_persist.held_messages) {
+      jpeq_lite::NetMessage msg;
+      msg.dc = h.dc;
+      msg.is_test = h.is_test;
+      msg.is_update = h.is_update;
+      msg.source_tag = h.source_tag;
+      msg.subject_key = h.subject_key;
+      msg.content_key = h.content_key;
+      msg.cross.clear_subjects = h.clear_subjects;
+      msg.cross.force_emit = h.force_emit;
+      for (const auto& line : h.lines)
+        msg.lines.push_back({line.text, line.priority});
+      for (const auto& facet : h.facets)
+        msg.cross.add(facet.subject, facet.name, facet.value);
+      if (g_suppressed_pending.size() < 32)
+        g_suppressed_pending.push_back(std::move(msg));
+    }
+    int restored_discord = 0, restored_mqtt = 0;
+    for (const auto& copy : g_persist.discord_copies) {
+      DiscordJob job;
+      std::snprintf(job.text, sizeof(job.text), "%s",
+                    copy.text.c_str());
+      job.urgent = copy.urgent ? 1 : 0;
+      if (g_discord_queue &&
+          xQueueSend(g_discord_queue, &job, 0) == pdTRUE) {
+        copy_health_queued(g_discord_health, copy.urgent);
+        discord_mirror_add(job.text, copy.urgent);
+        ++restored_discord;
+      }
+    }
+    for (const auto& copy : g_persist.mqtt_copies) {
+      MqttJob job;
+      job.len = static_cast<uint16_t>(copy.data.size());
+      job.prio = static_cast<uint8_t>(copy.priority);
+      std::snprintf(job.topic, sizeof(job.topic), "%s",
+                    copy.topic.c_str());
+      std::memcpy(job.data, copy.data.data(), copy.data.size());
+      if (g_mqtt_queue &&
+          xQueueSend(g_mqtt_queue, &job, 0) == pdTRUE) {
+        copy_health_queued(g_mqtt_health, copy.priority <= 3);
+        mqtt_mirror_add(copy.priority, job.topic, job.data,
+                        job.len);
+        ++restored_mqtt;
+      }
+    }
+    if (!g_persist.tornado_stages.empty() ||
+        !g_persist.held_messages.empty() || restored_discord ||
+        restored_mqtt)
+      persist_logf(LogLvl::kInfo,
+                   "[state] restored tornado_stages=%lu held=%lu "
+                   "discord_copies=%d mqtt_copies=%d",
+                   (unsigned long)g_persist.tornado_stages.size(),
+                   (unsigned long)g_suppressed_pending.size(),
+                   restored_discord, restored_mqtt);
+    if (!g_persist.wdt_stale_task.empty())
+      persist_logf(LogLvl::kError,
+                   "[wdt] previous stale task=%s age=%llds "
+                   "epoch=%lld (recorded before reboot)",
+                   g_persist.wdt_stale_task.c_str(),
+                   (long long)g_persist.wdt_stale_age_sec,
+                   (long long)g_persist.wdt_stale_epoch);
+  }
   int64_t now = now_epoch_sec();
   if (xSemaphoreTake(g_dm_mutex, portMAX_DELAY) == pdTRUE) {
     // Weather sent snapshot (saved every cycle but, until
@@ -4566,7 +5268,17 @@ static void handle_network_eew_locked(const jpeq_lite::EewEvent& ev,
 static void handle_network_eew(const jpeq_lite::EewEvent& ev,
                                uint64_t t0_us, bool is_test = false) {
   if (g_eew_mutex) xSemaphoreTake(g_eew_mutex, portMAX_DELAY);
-  handle_network_eew_locked(ev, t0_us, is_test);
+  try {
+    handle_network_eew_locked(ev, t0_us, is_test);
+  } catch (const std::bad_alloc&) {
+    ++g_alloc_contained;
+    persist_logf(LogLvl::kError,
+                 "[alloc] contained kind=eew-render event=%s "
+                 "heap=%lu; this report dropped, the other EEW "
+                 "route and later serials still arrive",
+                 ev.eventId.c_str(),
+                 (unsigned long)ESP.getFreeHeap());
+  }
   if (g_eew_mutex) xSemaphoreGive(g_eew_mutex);
 }
 
@@ -4915,9 +5627,13 @@ static void ws_p2p_task(void*) {
       int n;
       while ((n = p2p.poll([](const std::string& payload, bool is_text,
                               int64_t recv_us) {
-                if (is_text)
-                  dispatch_p2p_frame(payload,
-                                     static_cast<uint64_t>(recv_us));
+                if (is_text) {
+                  note_processing(kProcWsP2p);
+                  run_contained("ws-p2p-frame", [&] {
+                    dispatch_p2p_frame(
+                        payload, static_cast<uint64_t>(recv_us));
+                  });
+                }
               })) > 0)
         busy = true;
       if (n < 0) {
@@ -4938,15 +5654,28 @@ static void ws_p2p_task(void*) {
     // state is shared with the Wolfx task: hold g_eew_mutex
     // across take + offer.
     if (g_eew_mutex) xSemaphoreTake(g_eew_mutex, portMAX_DELAY);
-    auto deferred = g_eew_gate.takeDeferred(
-        static_cast<double>(now_epoch_sec()));
+    std::optional<jpeq_lite::EewEvent> deferred;
+    try {
+      deferred = g_eew_gate.takeDeferred(
+          static_cast<double>(now_epoch_sec()));
+    } catch (const std::bad_alloc&) {
+      ++g_alloc_contained;
+      persist_log(LogLvl::kError,
+                  "[alloc] contained kind=eew-deferred");
+    }
     if (deferred) {
       if (!cfg_snapshot().enable_eew) {
         Serial.println("[eew] deferred send skipped (disabled)");
       } else {
         uint64_t t0 = now_us();
         jpeq_lite::RenderOptions opt;
-        offer_network_eew_timed(*deferred, opt, t0, t0, "");
+        try {
+          offer_network_eew_timed(*deferred, opt, t0, t0, "");
+        } catch (const std::bad_alloc&) {
+          ++g_alloc_contained;
+          persist_log(LogLvl::kError,
+                      "[alloc] contained kind=eew-deferred-render");
+        }
         Serial.println("[eew] deferred report sent");
         persist_log(LogLvl::kInfo, "[eew] deferred report sent");
       }
@@ -5021,9 +5750,13 @@ static void ws_wolfx_task(void*) {
       int n;
       while ((n = wolfx.poll([](const std::string& payload,
                                 bool is_text, int64_t recv_us) {
-                if (is_text)
-                  dispatch_wolfx_frame(
-                      payload, static_cast<uint64_t>(recv_us));
+                if (is_text) {
+                  note_processing(kProcWsWolfx);
+                  run_contained("ws-wolfx-frame", [&] {
+                    dispatch_wolfx_frame(
+                        payload, static_cast<uint64_t>(recv_us));
+                  });
+                }
               })) > 0)
         busy = true;
       if (n < 0) {
@@ -5181,9 +5914,29 @@ static bool fetch_retry_backoff(int attempt, const char* url) {
 // retries).  The body buffer is cleared before every attempt so a
 // partial body from a failed attempt never leaks into the retry.
 // fetch_ok/fetch_ng count the logical outcome once, as before.
+// Non-emergency TLS serialisation (0.2.20): while a Discord post
+// holds the slot, fetch waits instead of handshaking a third
+// context next to the EEW WebSockets and the Discord session.
+// Bounded (20 s); EEW activity abandons the fetch at once (the
+// next polling cycle retries), so the EEW path is never held.
+// Emergency Discord copies never wait for fetch: they close the
+// fetch sessions first (discord_post_once), and a fetch already
+// in flight holds g_tls_mutex for its transfer, which is the
+// serialisation point for that overlap.
+static bool wait_for_discord_slot() {
+  if (!g_discord_tls_active) return true;
+  uint32_t start = millis();
+  while (g_discord_tls_active && millis() - start < 20000) {
+    if (eew_active_now()) return false;
+    vTaskDelay(pdMS_TO_TICKS(50));
+  }
+  return !eew_active_now();
+}
+
 static bool http_get_string(const char* url, std::string& body,
                             size_t cap, uint32_t total_ms = 0,
                             int attempts = 2) {
+  if (!wait_for_discord_slot()) return false;
   if (!fetch_gate_allows(url)) return false;  // host in backoff
   jpeq_fetch::HttpGetOptions opt;
   opt.max_body_bytes = cap;
@@ -5277,6 +6030,10 @@ struct PsramBody {
 static bool http_get_psram(const char* url, PsramBody& body, size_t cap,
                            uint32_t total_ms = 0, int attempts = 2,
                            int* tls_error_code_out = nullptr) {
+  if (!wait_for_discord_slot()) {
+    if (tls_error_code_out) *tls_error_code_out = 0;
+    return false;
+  }
   if (!fetch_gate_allows(url)) {
     if (tls_error_code_out) *tls_error_code_out = 0;
     return false;  // host in backoff; no TLS attempt is made
@@ -5357,6 +6114,31 @@ static bool http_get_psram(const char* url, PsramBody& body, size_t cap,
                   (unsigned long)g_fetch_log_gate.suppressed(),
                   result.tls_error.c_str());
   return false;
+}
+
+// Detail telegram fetch with one short-interval retry (0.2.20):
+// tornado/weather detail failures used to wait for the next
+// 60 s cycle (and the host backoff).  One retry after 5 s, only
+// when EEW is inactive, no Discord post holds the TLS slot, and
+// the heap is not tight (detail_retry_allowed); the wait itself
+// abandons on EEW activity.  The retry still passes the host
+// backoff gate inside http_get_psram, so a host in backoff is
+// not hammered.  `stats` may be nullptr.
+static bool http_get_detail_retry(const char* url, PsramBody& body,
+                                  size_t cap,
+                                  jpeqlite_ops::CycleStats* stats) {
+  int tls_err = 0;
+  if (http_get_psram(url, body, cap, 0, 2, &tls_err)) return true;
+  if (!jpeqlite_ops::detail_retry_allowed(
+          eew_active_now(), g_discord_tls_active, heap_tight_now(),
+          0))
+    return false;
+  for (int slept = 0; slept < 5000; slept += 50) {
+    if (eew_active_now() || g_discord_tls_active) return false;
+    vTaskDelay(pdMS_TO_TICKS(50));
+  }
+  if (stats) ++stats->detail_retry;
+  return http_get_psram(url, body, cap, 0, 1, &tls_err);
 }
 
 // Fetch a JMA Atom feed.  extra.xml is shared by weather, river,
@@ -5468,6 +6250,7 @@ struct MailJob {
   std::size_t exported_bytes = 0;
   int64_t log_epoch = 0;
   uint64_t log_uptime_ms = 0;
+  uint8_t hist_done = 0;  // unknown-word history already queued
 };
 static volatile bool g_log_export_queued = false;
 static volatile bool g_log_export_sent = false;  // housekeep trims
@@ -5521,9 +6304,9 @@ static std::string rfc5322_date_jst() {
                 tmv.tm_sec);
   return buf;
 }
-static void alert_mail_enqueue(const std::string& subject,
-                               const std::string& body,
-                               const std::string& hist) {
+static void alert_mail_enqueue_inner(const std::string& subject,
+                                     const std::string& body,
+                                     const std::string& hist) {
   if (!jpeq_smtp::configured(alert_mail_config())) {
     Serial.println("[mail] not configured (send_config.h ALERT_*); "
                    "log only");
@@ -5539,6 +6322,13 @@ static void alert_mail_enqueue(const std::string& subject,
   std::snprintf(job.hist, sizeof(job.hist), "%s", hist.c_str());
   if (xQueueSend(g_mail_queue, &job, 0) != pdTRUE)
     Serial.println("[mail] queue full, dropped");
+}
+static void alert_mail_enqueue(const std::string& subject,
+                               const std::string& body,
+                               const std::string& hist) {
+  run_contained("mail-enqueue", [&] {
+    alert_mail_enqueue_inner(subject, body, hist);
+  });
 }
 
 // Dictionary-unknown word handling (2026-12-17, YNGMT; test
@@ -5638,16 +6428,38 @@ static void unknown_word_check_text(const std::string& source,
   unknown_word_record(source, line,
                       "電文はそのまま送信済みです。", {});
 }
-static void mail_task(void*) {
-  for (;;) {
-    MailJob job;
-    if (xQueueReceive(g_mail_queue, &job, pdMS_TO_TICKS(1000)) !=
-        pdTRUE)
-      continue;
-    if (job.hist[0] && g_hist_queue) {
+static void mail_job_run(MailJob& job) {
+    note_processing(kProcMail);
+    if (job.hist[0] && !job.hist_done && g_hist_queue) {
       HistLine hl;
       std::snprintf(hl.text, sizeof(hl.text), "%s", job.hist);
       xQueueSend(g_hist_queue, &hl, 0);
+      job.hist_done = 1;
+    }
+    // Heap-pressure deferral (0.2.20): mail is never urgent, so
+    // under heap pressure it does not proceed even after the
+    // heap-guard wait cap -- it goes back to the front of the
+    // queue for the next cycle.  The unknown-word record itself
+    // is already in the persistent log/history, so nothing is
+    // lost by the delay.  Log HTTP export (kind 2, plain HTTP)
+    // has no TLS context and is not deferred.
+    if (job.kind != 2) {
+      heap_guard_wait(false, 300000,
+                      job.kind == 1 ? "log-mail" : "mail");
+      jpeqlite_ops::TlsInputs tls_in;
+      tls_in.heap_tight = heap_tight_now();
+      if (jpeqlite_ops::tls_decision(jpeqlite_ops::TlsJob::kMail,
+                                     tls_in) ==
+          jpeqlite_ops::TlsDecision::kDeferNextCycle) {
+        persist_logf(LogLvl::kWarn,
+                     "[mail] deferred to next cycle kind=%d "
+                     "heap=%lu max=%lu",
+                     job.kind, (unsigned long)ESP.getFreeHeap(),
+                     (unsigned long)ESP.getMaxAllocHeap());
+        xQueueSendToFront(g_mail_queue, &job, 0);
+        vTaskDelay(pdMS_TO_TICKS(60000));
+        return;
+      }
     }
     if (WiFi.status() != WL_CONNECTED) {
       Serial.println("[mail] dropped (WiFi unavailable)");
@@ -5661,7 +6473,7 @@ static void mail_task(void*) {
         g_log_export_queued = false;
         g_log_export_retry_ms = millis() + 60000;
       }
-      continue;
+      return;
     }
     if (job.kind == 2) {
       // Rotated log chunk straight to the old JPEQ PC by HTTP
@@ -5699,7 +6511,7 @@ static void mail_task(void*) {
             millis() + jpeq_lite::log_http::retryDelayMs(
                            g_log_http_fail_count);
       }
-      continue;
+      return;
     }
     if (job.kind == 1) {
       // Discarded log generation as .log attachment file(s),
@@ -5712,7 +6524,6 @@ static void mail_task(void*) {
       // Log mail is the long-outage fallback; it can wait
       // (bounded) for a roomier heap instead of squeezing a
       // third TLS context next to both EEW WebSockets.
-      heap_guard_wait(false, 300000, "log-mail");
       bool all_ok =
           job.log_attachments && !job.log_attachments->empty();
       std::size_t total = all_ok ? job.log_attachments->size() : 0;
@@ -5731,10 +6542,12 @@ static void mail_task(void*) {
         xSemaphoreTake(g_tls_mutex, portMAX_DELAY);
         close_all_fetch_sessions_locked();
         tls_reserve_release();
+        g_mail_tls_active = true;
         bool ok = jpeq_smtp::sendAlertMailWithAttachment(
             alert_mail_config(), subject, note,
             rfc5322_date_jst(), filename,
             (*job.log_attachments)[i]);
+        g_mail_tls_active = false;
         tls_reserve_acquire();
         xSemaphoreGive(g_tls_mutex);
         persist_logf(ok ? LogLvl::kInfo : LogLvl::kWarn,
@@ -5753,7 +6566,7 @@ static void mail_task(void*) {
       } else {
         g_log_export_retry_ms = millis() + 600000;
       }
-      continue;
+      return;
     }
     // SMTP TLS handshake shares the fetch TLS budget: serialise
     // with fetches and use the handshake reserve.  Held keep-alive
@@ -5765,10 +6578,10 @@ static void mail_task(void*) {
     // held this is again a third context; if the heap cannot
     // hold it, mail fails and retries later.  No EEW socket is
     // disconnected for a mail handshake (0.2.18).
-    heap_guard_wait(false, 300000, "mail");
     xSemaphoreTake(g_tls_mutex, portMAX_DELAY);
     close_all_fetch_sessions_locked();
     tls_reserve_release();
+    g_mail_tls_active = true;
     const bool mail_ok = jpeq_smtp::sendAlertMail(
         alert_mail_config(), job.subject, job.body,
         rfc5322_date_jst());
@@ -5776,15 +6589,35 @@ static void mail_task(void*) {
                  "[mail] %s stage=%s code=%d",
                  mail_ok ? "sent" : "FAILED",
                  jpeq_smtp::lastMailStage(), jpeq_smtp::lastMailCode());
+    g_mail_tls_active = false;
     tls_reserve_acquire();
     xSemaphoreGive(g_tls_mutex);
+}
+
+static void mail_task(void*) {
+  for (;;) {
+    MailJob job;
+    if (xQueueReceive(g_mail_queue, &job, pdMS_TO_TICKS(1000)) !=
+        pdTRUE)
+      continue;
+    // Entrance containment: allocation failure in mail building
+    // drops this job (logged by kind); log-export jobs stay
+    // pending on flash and housekeep re-queues them.
+    if (!run_contained("mail", [&] { mail_job_run(job); })) {
+      g_mail_tls_active = false;
+      if (job.kind == 1 || job.kind == 2) {
+        delete job.log_attachments;
+        delete job.log_body;
+        g_log_export_queued = false;
+        g_log_export_retry_ms = millis() + 60000;
+      }
+    }
   }
 }
 
 // ---- weather cycle (R8 + XML dual path) ----------------------------------
-// Messages rendered during the startup suppression window,
-// flushed when it ends (weather, volcano, river alike).
-static std::vector<jpeq_lite::NetMessage> g_suppressed_pending;
+// Held startup messages live in g_suppressed_pending (defined
+// with the operational-health globals; persisted across reboot).
 static bool g_weather_first_cycle = true;
 static uint64_t g_xml_extra_l_last_ms = 0;
 static bool g_extra_l_due = true;  // first cycle + catch-up re-arm
@@ -5823,6 +6656,8 @@ static void weather_send_changes() {
                    "[wx] held-message queue full, %lu area "
                    "changes dropped at startup",
                    (unsigned long)changes.size());
+    g_weather_cycle_stats.sent +=
+        static_cast<uint32_t>(changes.size());
     Serial.printf("[wx] %lu area changes held for startup "
                   "window end\n",
                   (unsigned long)changes.size());
@@ -5830,6 +6665,8 @@ static void weather_send_changes() {
     return;
   }
   offer_net_message(msg);
+  g_weather_cycle_stats.sent +=
+      static_cast<uint32_t>(changes.size());
   g_last_warning_send_epoch = now;
   Serial.printf("[wx] sent changes for %lu areas\n",
                 (unsigned long)changes.size());
@@ -5876,6 +6713,8 @@ static void weather_send_lifted() {
   auto msg = g_pipeline->net_renderer().renderWeatherLifted(areas,
                                                             lifted_opt);
   offer_net_message(msg);
+  g_weather_cycle_stats.sent +=
+      static_cast<uint32_t>(lifted.size());
   g_last_warning_send_epoch = now;
   Serial.printf("[wx] sent lifted for %lu areas\n",
                 (unsigned long)areas.size());
@@ -5891,8 +6730,13 @@ static void weather_xml_feed(const char* url, bool& any_success) {
   std::vector<std::string> filter;
   for (const char* c : kCodes) filter.push_back(c);
   auto entries = fetch_feed(url, g_health_r8xml, filter, true);
-  if (!entries) return;
+  if (!entries) {
+    ++g_weather_cycle_stats.list_fail;
+    return;
+  }
   any_success = true;
+  g_weather_cycle_stats.list +=
+      static_cast<uint32_t>(entries->size());
   // Latest telegram per (code, region) only: extra_l carries
   // thousands of VPWW entries, and XmlWarningState keeps the
   // newest snapshot per region/code anyway.
@@ -5931,6 +6775,8 @@ static void weather_xml_feed(const char* url, bool& any_success) {
                const jpeq_lite::AtomEntry& b) {
               return a.updated > b.updated;
             });
+  g_weather_cycle_stats.target +=
+      static_cast<uint32_t>(latest.size());
   int detail_fetches = 0;
   for (const auto& entry : latest) {
     const char* code = nullptr;
@@ -5938,8 +6784,14 @@ static void weather_xml_feed(const char* url, bool& any_success) {
       if (entry.href.find(c) != std::string::npos) code = c;
     if (!code) continue;
     std::string eid = entry.id.empty() ? entry.href : entry.id;
-    if (g_processed_ids.containsId(eid)) continue;
-    if (entry_too_old(entry)) continue;
+    if (g_processed_ids.containsId(eid)) {
+      ++g_weather_cycle_stats.duplicate;
+      continue;
+    }
+    if (entry_too_old(entry)) {
+      ++g_weather_cycle_stats.stale;
+      continue;
+    }
     if (detail_fetches >= 16) {
       g_extra_l_due = true;
       Serial.println("[wx] XML detail catch-up capped this cycle");
@@ -5947,11 +6799,19 @@ static void weather_xml_feed(const char* url, bool& any_success) {
     }
     ++detail_fetches;
     PsramBody body;
-    if (!http_get_psram(entry.href.c_str(), body, 256 * 1024))
+    if (!http_get_detail_retry(entry.href.c_str(), body,
+                               256 * 1024,
+                               &g_weather_cycle_stats)) {
+      ++g_weather_cycle_stats.detail_fail;
       continue;
+    }
     auto snap = jpeq_lite::parseVpww(body.view(), region_code_of(entry.href),
                                      code);
-    if (!snap) continue;
+    if (!snap) {
+      ++g_weather_cycle_stats.detail_fail;
+      continue;
+    }
+    if (snap->is_test) ++g_weather_cycle_stats.training;
     for (uint32_t unknown : snap->unknown_areas)
       Serial.printf("[wx] unknown area code %06u (vpww=%s) not "
                     "ingested\n",
@@ -5990,7 +6850,19 @@ static void weather_sweep_alert_log(
                "maxLv=%d",
                source, areas, kinds, max_level);
 }
+// One decision line per weather cycle (0.2.20), then reset.
+// Lifted sends between cycles accumulate into the next line.
+// expired stays 0 on this path: stale kinds are excluded inside
+// collectSendable and are not separately visible here.
+static void weather_cycle_log() {
+  char line[256];
+  g_weather_cycle_stats.format(line, sizeof(line), "wx");
+  Serial.println(line);
+  persist_log(LogLvl::kInfo, line);
+  g_weather_cycle_stats.reset();
+}
 static void weather_cycle() {
+  note_processing(kProcFetchWeather);
   ++g_weather_cycle_count;
   // reserve/sessions are an unsynchronised diagnostic snapshot
   // (another task may be mid-handshake); they exist so a future
@@ -6095,9 +6967,22 @@ static void weather_cycle() {
       // EEW in progress: finish the sweep next cycle rather than
       // holding TLS/heap against the EEW path.
       Serial.println("[wx] R8 sweep paused for EEW");
+      g_weather_cycle_stats.list +=
+          static_cast<uint32_t>(offices.size());
+      g_weather_cycle_stats.target +=
+          static_cast<uint32_t>(offices.size());
+      g_weather_cycle_stats.detail_fail +=
+          static_cast<uint32_t>(failed_offices);
+      weather_cycle_log();
       return;
     }
   }
+  g_weather_cycle_stats.list +=
+      static_cast<uint32_t>(offices.size());
+  g_weather_cycle_stats.target +=
+      static_cast<uint32_t>(offices.size());
+  g_weather_cycle_stats.detail_fail +=
+      static_cast<uint32_t>(failed_offices);
   Serial.printf("[wx] R8 sweep %lu offices, %d failed, %lu ms\n",
                 (unsigned long)offices.size(), failed_offices,
                 (unsigned long)(millis() - sweep_start));
@@ -6166,7 +7051,10 @@ static void weather_cycle() {
           started, g_r8_consecutive_complete_failures, msg);
       alert_mail_enqueue("[JPEQ] R8取得障害の発生", body);
     }
-    if (xml.covered.empty()) return;
+    if (xml.covered.empty()) {
+      weather_cycle_log();
+      return;
+    }
     std::vector<jpeq_lite::AreaObservation> merged;
     for (uint32_t area : xml.covered) {
       if (const auto* obs = xml_obs_of(area)) merged.push_back(*obs);
@@ -6183,6 +7071,7 @@ static void weather_cycle() {
     // first-cycle flag stays until a full R8 cycle; uncovered
     // areas apply when they first appear.
     weather_send_changes();
+    weather_cycle_log();
     return;
   }
   if (failed_offices > 0) {
@@ -6292,6 +7181,7 @@ static void weather_cycle() {
   // they first appear; absent areas keep prior state.
   if (failed_offices == 0) g_weather_first_cycle = false;
   weather_send_changes();
+  weather_cycle_log();
 }
 
 // ---- volcano / river / megaquake / typhoon feeds -------------------------
@@ -6309,6 +7199,7 @@ static void offer_or_hold(const jpeq_lite::NetMessage& msg) {
                    "[startup] held-message queue full, message "
                    "dropped lines=%lu",
                    (unsigned long)msg.lines.size());
+    persist_save();  // held message survives a reboot (0.2.20)
     return;
   }
   offer_net_message(msg);
@@ -6730,42 +7621,75 @@ static std::string xml_tag_text(std::string_view xml,
 }
 
 static void tornado_cycle() {
+  note_processing(kProcFetchTornado);
+  // Decision accounting (0.2.20): one line per cycle, including
+  // the list-fetch failure that used to return in silence, so a
+  // missed advisory can be traced to its stage from the log.
+  jpeqlite_ops::CycleStats stats;
+  auto log_cycle = [&] {
+    char line[256];
+    stats.format(line, sizeof(line), "tornado");
+    Serial.println(line);
+    persist_log(LogLvl::kInfo, line);
+  };
   auto entries = fetch_feed(jpeq_lite::endpoints::kJmaExtraXml,
                             g_health_megaquake);
-  if (!entries) return;
+  if (!entries) {
+    stats.list_fail = 1;
+    log_cycle();
+    return;
+  }
+  stats.list = static_cast<uint32_t>(entries->size());
   // Collect first, send after: VPHW50 and VPHW51 for the same
   // area+validity in one feed cycle are one advisory (2026-12-18
   // screenshot: both went out).  Keep only the sighting version.
+  // The feed entry id rides with the candidate: it is recorded
+  // processed only once the candidate is sent or judged a
+  // duplicate, so a queue/allocation failure retries next cycle
+  // instead of losing the advisory (err toward sending).
   struct Candidate {
     uint32_t area_code = 0;
     std::string when;
     std::string valid;
     bool sighting = false;
+    std::string eid;
   };
   std::vector<Candidate> candidates;
   for (const auto& entry : *entries) {
     bool sighting = entry.href.find("VPHW51") != std::string::npos;
     if (!sighting &&
         entry.href.find("VPHW50") == std::string::npos) continue;
+    ++stats.target;
     std::string eid = entry.id.empty() ? entry.href : entry.id;
-    if (g_processed_ids.containsId(eid)) continue;
+    if (g_processed_ids.containsId(eid)) {
+      ++stats.duplicate;
+      continue;
+    }
     auto updated = jpeq_lite::parseIso8601ToEpoch(entry.updated);
     if (updated && now_epoch_sec() - *updated >= 7200) {
       g_processed_ids.recordId(eid);  // stale: record, never send
+      ++stats.stale;
       continue;
     }
     PsramBody body;
-    if (!http_get_psram(entry.href.c_str(), body, 256 * 1024))
+    if (!http_get_detail_retry(entry.href.c_str(), body,
+                               256 * 1024, &stats)) {
+      ++stats.detail_fail;  // not processed: next cycle retries
       continue;
+    }
     std::string_view xml = body.view();
     if (xml_tag_text(xml, "Status") != "通常") {
       g_processed_ids.recordId(eid);  // training/test: not sent
+      ++stats.training;
       continue;
     }
     std::string valid = xml_tag_text(xml, "ValidDateTime");
     auto valid_epoch = jpeq_lite::parseIso8601ToEpoch(valid);
-    g_processed_ids.recordId(eid);
-    if (valid_epoch && now_epoch_sec() > *valid_epoch) continue;
+    if (valid_epoch && now_epoch_sec() > *valid_epoch) {
+      g_processed_ids.recordId(eid);
+      ++stats.expired;
+      continue;
+    }
     std::string report = xml_tag_text(xml, "ReportDateTime");
     std::string when = jst_now_display();
     if (report.size() >= 16) {
@@ -6780,11 +7704,20 @@ static void tornado_cycle() {
       area_code =
           static_cast<uint32_t>(std::strtoul(code.c_str(), nullptr, 10));
     }
-    Candidate cand{area_code, when, valid, sighting};
+    Candidate cand{area_code, when, valid, sighting, eid};
     bool replaced = false;
     for (auto& c : candidates) {
       if (c.area_code == cand.area_code && c.valid == cand.valid) {
-        if (cand.sighting && !c.sighting) c = cand;
+        // Same advisory in one cycle: the sighting version
+        // replaces the advisory; the replaced entry is a
+        // duplicate of the kept one and is recorded processed.
+        if (cand.sighting && !c.sighting) {
+          g_processed_ids.recordId(c.eid);
+          c = cand;
+        } else {
+          g_processed_ids.recordId(cand.eid);
+        }
+        ++stats.duplicate;
         replaced = true;
         break;
       }
@@ -6795,35 +7728,68 @@ static void tornado_cycle() {
     std::string area_en;
     uint32_t office = 0;
     jpeq_lite::weatherAreaNameEn(cand.area_code, area_en, office);
-    {
-      static std::vector<std::pair<std::string, int>> stages;
-      std::string key = std::to_string(office ? office : cand.area_code) +
-                        "|" + cand.valid;
-      int stage = cand.sighting ? 51 : 50;
-      int prev = 0;
-      for (auto& [k, v] : stages) if (k == key) prev = v;
-      if (prev >= stage) continue;
-      bool found = false;
-      for (auto& [k, v] : stages)
-        if (k == key) { v = stage; found = true; }
-      if (!found) {
-        stages.push_back({key, stage});
-        if (stages.size() > 256) stages.erase(stages.begin());
-      }
+    std::string key = std::to_string(office ? office : cand.area_code) +
+                      "|" + cand.valid;
+    int stage = cand.sighting ? 51 : 50;
+    // Stage record is persisted (g_tornado_stages): after a
+    // reboot a 50 repeat of a validity whose 51 already sent is
+    // still a duplicate, and a 51 never sent is not suppressed.
+    if (!g_tornado_stages.should_send(key, stage)) {
+      g_processed_ids.recordId(cand.eid);
+      ++stats.duplicate;
+      persist_save();
+      continue;
     }
     std::string valid_hhmm =
         cand.valid.size() >= 16 ? cand.valid.substr(11, 5) : "";
     auto msg = jpeq_lite::renderTornadoAdvisory(
         cand.area_code, cand.when, valid_hhmm, cand.sighting);
+    jpeq_lite_integration::OfferResult result =
+        jpeq_lite_integration::OfferResult::kNothingQueued;
     if (xSemaphoreTake(g_pipeline_mutex, portMAX_DELAY) == pdTRUE) {
-      g_pipeline->offer_network_message(msg, now_epoch_sec());
+      try {
+        result = g_pipeline->offer_network_message(
+            msg, now_epoch_sec());
+      } catch (const std::bad_alloc&) {
+        xSemaphoreGive(g_pipeline_mutex);
+        ++stats.detail_fail;
+        persist_logf(LogLvl::kWarn,
+                     "[tornado] offer dropped kind=tornado "
+                     "reason=alloc; entry left unprocessed for "
+                     "next cycle");
+        continue;
+      }
       xSemaphoreGive(g_pipeline_mutex);
     }
-    Serial.printf("[tornado] sent %s\n", msg.lines[1].text.c_str());
-    persist_logf(LogLvl::kInfo, "[tornado] sent %s",
-                 msg.lines[1].text.c_str());
+    using R = jpeq_lite_integration::OfferResult;
+    if (result != R::kQueued &&
+        result != R::kSuppressedExactDup &&
+        result != R::kSuppressedArbiter) {
+      // Nothing queued (overflow etc.): leave the entry
+      // unprocessed and the stage unrecorded so the next cycle
+      // retries.  A duplicate judgement, by contrast, means the
+      // content already went out on another route.
+      ++stats.detail_fail;
+      persist_logf(LogLvl::kWarn,
+                   "[tornado] offer not queued result=%s; entry "
+                   "left unprocessed for next cycle",
+                   offer_result_name(result));
+      continue;
+    }
+    g_tornado_stages.record(key, stage);
+    g_processed_ids.recordId(cand.eid);
+    if (result == R::kQueued) {
+      ++stats.sent;
+      Serial.printf("[tornado] sent %s\n",
+                    msg.lines[1].text.c_str());
+      persist_logf(LogLvl::kInfo, "[tornado] sent %s",
+                   msg.lines[1].text.c_str());
+    } else {
+      ++stats.duplicate;
+    }
     persist_save();
   }
+  log_cycle();
 }
 
 static bool typhoon_cycle(bool force) {
@@ -6956,6 +7922,7 @@ static void typhoon_marine_cycle() {
   static std::vector<std::string> typhoon_events_sent;
   std::vector<std::string> marine_now;
   bool marine_seen = false;
+  int64_t marine_issue_epoch = 0;  // latest marine entry update
   auto send2 = [](const std::string& a, const std::string& b) {
     for (int i = 0; i < 2; ++i) {
       const std::string& line = i == 0 ? a : b;
@@ -7022,6 +7989,8 @@ static void typhoon_marine_cycle() {
                     number.c_str());
     } else {
       marine_seen = true;
+      if (updated && *updated > marine_issue_epoch)
+        marine_issue_epoch = *updated;
       size_t pos = 0;
       while (true) {
         size_t item = xml.find("<Item>", pos);
@@ -7109,7 +8078,25 @@ static void typhoon_marine_cycle() {
       bool first_area = true;
       auto emit = [&](const std::string& l) {
         if (!title_sent) {
-          send2("[[MARINE WARNING]] " + when, l);
+          // Delayed suffix (0.2.20, threshold/notation decision
+          // pending; ops_health.hpp): judged from the feed
+          // entry's announcement time against now.  The title
+          // form is otherwise unchanged and an old announcement
+          // is still sent.
+          std::string suffix;
+          if (marine_issue_epoch > 0) {
+            time_t it = static_cast<time_t>(marine_issue_epoch);
+            struct tm tmv;
+            localtime_r(&it, &tmv);
+            char issued[24];
+            std::snprintf(issued, sizeof(issued),
+                          "%04d/%02d/%02d %02d:%02d",
+                          tmv.tm_year + 1900, tmv.tm_mon + 1,
+                          tmv.tm_mday, tmv.tm_hour, tmv.tm_min);
+            suffix = jpeqlite_ops::marine_delayed_suffix(
+                issued, now_epoch_sec());
+          }
+          send2("[[MARINE WARNING]] " + when + suffix, l);
           title_sent = true;
         } else {
           if (xSemaphoreTake(g_pipeline_mutex, portMAX_DELAY) ==
@@ -7464,9 +8451,25 @@ static void history_fetch() {
 static std::string build_test_message(const char* tag, bool discord_self) {
   auto cfg = cfg_snapshot();
   bool lora_ok = cfg.use_lora && g_radio.ready();
-  bool mqtt_ok = cfg.use_mqtt && g_send.mqtt_up;
-  bool discord_ok = cfg.enable_discord &&
-                    (discord_self || (JPEQ_DISCORD_WEBHOOK[0] != '\0'));
+  // Discord/MQTT by recorded copy outcomes (0.2.20), not by
+  // configuration/connection alone: DROP and posting failures
+  // used to leave Discord ACTIVE, and MQTT publish failures were
+  // invisible.  Emergency copies count first (an unrecovered
+  // emergency failure is INACTIVE), a quiet period with no
+  // attempts is not a failure, and the 3 h [[SCH_TX]] cadence
+  // bounds how old a success may be once failures follow it
+  // (ops_health.hpp CopyHealth).  discord_self is the Discord
+  // copy of this very message being judged from inside its own
+  // post path; configuration still gates it.
+  auto discord_health = copy_health_snapshot(g_discord_health);
+  auto mqtt_health = copy_health_snapshot(g_mqtt_health);
+  bool discord_ok = discord_health.active(
+      cfg.enable_discord,
+      discord_self || (JPEQ_DISCORD_WEBHOOK[0] != '\0'), true,
+      millis());
+  bool mqtt_ok = mqtt_health.active(cfg.use_mqtt,
+                                    JPEQ_MQTT_HOST[0] != '\0',
+                                    g_send.mqtt_up, millis());
   // Fetch and satellite reception are part of "working"
   // (2026-12-22 audit: <ALL WORKING> went out through a
   // 41-hour fetch outage and a ~9.8-hour satellite silence).
@@ -7637,7 +8640,8 @@ static void net_task(void*) {
   while (WiFi.status() != WL_CONNECTED ||
          now_epoch_sec() < 1577836800)
     vTaskDelay(pdMS_TO_TICKS(500));
-  history_fetch();
+  note_processing(kProcFetchOther);
+  run_contained("fetch-history", [] { history_fetch(); });
   // Python: 120 s suppression runs from periodic-loop start,
   // after the startup history fetch.
   g_startup_suppress.begin(millis());
@@ -7667,9 +8671,15 @@ static void net_task(void*) {
                     "startup suppression\n",
                     (unsigned long)g_suppressed_pending.size());
       g_suppressed_pending.clear();
+      // No immediate persist of the cleared held list: if the
+      // unit reboots before these queued chunks transmit, the
+      // persisted held copies re-offer them (arbiter dedup
+      // suppresses a true duplicate); the next periodic persist
+      // clears the record.  Err toward sending.
       g_last_warning_send_epoch = now_epoch_sec();
     }
-    weather_send_lifted();
+    run_contained("weather-lifted",
+                  [] { weather_send_lifted(); });
     // Typhoon scheduled forced send at 0,3,...,21 minute 0.
     {
       time_t now_t = time(nullptr);
@@ -7681,7 +8691,12 @@ static void net_task(void*) {
         std::snprintf(slot, sizeof(slot), "%04d%02d%02dT%02d",
                       tm_jst.tm_year + 1900, tm_jst.tm_mon + 1,
                       tm_jst.tm_mday, tm_jst.tm_hour);
-        if (last_typhoon_slot != slot && typhoon_cycle(true))
+        bool typhoon_handled = false;
+        if (last_typhoon_slot != slot)
+          run_contained("fetch-typhoon", [&] {
+            typhoon_handled = typhoon_cycle(true);
+          });
+        if (typhoon_handled)
           last_typhoon_slot = slot;  // only on handled fetch
       }
     }
@@ -7696,48 +8711,49 @@ static void net_task(void*) {
         1000;
     if (first_loop || now_ms - last_weather >= jma_ms) {
       last_weather = millis();  // stamp at cycle start (Python parity)
-      weather_cycle();
+      run_contained("fetch-weather", [] { weather_cycle(); });
     }
     if (first_loop || now_ms - last_mega >= jma_ms) {
       last_mega = millis();  // stamp at cycle start (Python parity)
-      megaquake_cycle();
+      run_contained("fetch-megaquake", [] { megaquake_cycle(); });
     }
     if (first_loop || now_ms - last_river >= jma_ms) {
       last_river = millis();  // stamp at cycle start (Python parity)
-      river_cycle();
+      run_contained("fetch-river", [] { river_cycle(); });
     }
     if (first_loop || now_ms - last_volcano >= jma_ms) {
       last_volcano = millis();  // stamp at cycle start (Python parity)
-      volcano_cycle();
+      run_contained("fetch-volcano", [] { volcano_cycle(); });
     }
     if (first_loop || now_ms - last_tornado >= jma_ms) {
       last_tornado = millis();
-      tornado_cycle();
+      run_contained("fetch-tornado", [] { tornado_cycle(); });
     }
     if (first_loop || now_ms - last_vpbs >= jma_ms) {
       last_vpbs = millis();
-      vpbs_cycle();
+      run_contained("fetch-vpbs", [] { vpbs_cycle(); });
     }
     if (first_loop || now_ms - last_wolfx_eqlist >= jma_ms) {
       last_wolfx_eqlist = millis();
-      wolfx_eqlist_cycle();
+      run_contained("fetch-wolfx-eqlist", [] { wolfx_eqlist_cycle(); });
     }
     if (first_loop || now_ms - last_tsu >= tsu_ms) {
       last_tsu = millis();  // stamp at cycle start (Python parity)
-      tsunami_fallback_cycle();
+      run_contained("fetch-tsunami", [] { tsunami_fallback_cycle(); });
     }
     if (g_eq_catchup_pending) {
       g_eq_catchup_pending = false;
       Serial.println("[history] WS reconnect EQ catch-up");
-      history_fetch();  // 15 min 551 catch-up, dedup inside
+      run_contained("fetch-history",
+                    [] { history_fetch(); });  // 551 catch-up
     }
     if (first_loop || now_ms - last_vxse >= 60000) {
       last_vxse = millis();
-      vxse_cycle();
+      run_contained("fetch-vxse", [] { vxse_cycle(); });
     }
     if (first_loop || now_ms - last_marine >= 600000) {
       last_marine = millis();
-      typhoon_marine_cycle();
+      run_contained("fetch-marine", [] { typhoon_marine_cycle(); });
     }
     if (now_ms - last_persist >= 60000) {
       persist_save();
@@ -8484,7 +9500,9 @@ static bool ota_http_get(const char* url,
       close_all_fetch_sessions_locked();
       tls_reserve_release();
     }
+    g_ota_tls_active = true;
     result = session.get(url, on_body, opt);
+    g_ota_tls_active = false;
     if (handshake) tls_reserve_acquire();
     session.close();  // inside the mutex: no idle 4th context
     xSemaphoreGive(g_tls_mutex);
@@ -8803,6 +9821,25 @@ static bool ota_apply_if_quiet() {
   return true;  // unreachable
 }
 
+// OTA check deferral (0.2.20): a non-forced check does not start
+// while Discord copies are queued or posting, under heap
+// pressure, or during EEW handling -- it is rescheduled minutes
+// later instead of competing for the non-emergency TLS slot.
+// A forced check (operator request) proceeds as before.
+static bool ota_check_deferred() {
+  jpeqlite_ops::TlsInputs in;
+  in.heap_tight = heap_tight_now();
+  in.discord_active = g_discord_tls_active;
+  in.discord_queue_depth =
+      g_discord_queue
+          ? static_cast<int>(uxQueueMessagesWaiting(g_discord_queue))
+          : 0;
+  in.eew_active = eew_active_now();
+  return jpeqlite_ops::tls_decision(
+             jpeqlite_ops::TlsJob::kOtaCheck, in) ==
+         jpeqlite_ops::TlsDecision::kDeferNextCycle;
+}
+
 static void ota_task(void*) {
   // Internal stack (created without PSRAM caps): this task writes
   // flash, and a PSRAM-stack task writing flash asserts when the
@@ -8816,7 +9853,17 @@ static void ota_task(void*) {
       g_ota_request = 0;
       g_ota_busy = true;
       if (request == 1 || request == 2) {
-        ota_check(request == 2);
+        note_processing(kProcOta);
+        if (request == 1 && ota_check_deferred()) {
+          ota_set_status(
+              "check deferred: discord queue/heap/EEW");
+          persist_log(LogLvl::kInfo,
+                      "[ota] check deferred: discord "
+                      "queue/heap/EEW");
+        } else {
+          run_contained("ota-check",
+                        [&] { ota_check(request == 2); });
+        }
       } else if (request == 3) {
         apply_armed = true;
         ota_set_status("apply armed (quiet condition applies)");
@@ -8837,10 +9884,21 @@ static void ota_task(void*) {
       apply_armed = false;
     } else {
       if (millis() >= next_periodic_ms) {
-        next_periodic_ms = millis() + 6ull * 3600 * 1000;
-        g_ota_busy = true;
-        ota_check(false);
-        g_ota_busy = false;
+        note_processing(kProcOta);
+        if (ota_check_deferred()) {
+          // Retry in 5 min, not at the 6 h cadence.
+          next_periodic_ms = millis() + 300000;
+          ota_set_status(
+              "check deferred: discord queue/heap/EEW");
+          persist_log(LogLvl::kInfo,
+                      "[ota] periodic check deferred: discord "
+                      "queue/heap/EEW; retry in 5 min");
+        } else {
+          next_periodic_ms = millis() + 6ull * 3600 * 1000;
+          g_ota_busy = true;
+          run_contained("ota-check", [&] { ota_check(false); });
+          g_ota_busy = false;
+        }
       }
       std::string staged;
       if (g_ota_mutex &&
@@ -9634,13 +10692,19 @@ static void housekeep_task(void*) {
       }
     }
 
+    note_processing(kProcHousekeep);
     if (!eew_active_now() && g_dm_save_dirty) {
       g_dm_save_dirty = false;
-      dm_save_state();
+      run_contained("housekeep-dm-save",
+                    [] { dm_save_state(); });
     }
     if (!eew_active_now() && g_persist_dirty) {
       g_persist_dirty = false;
-      persist_save_now();
+      // On allocation failure the dirty flag is re-armed so the
+      // state write retries next second instead of being lost.
+      if (!run_contained("housekeep-persist-save",
+                         [] { persist_save_now(); }))
+        g_persist_dirty = true;
     }
     if (!eew_active_now() && g_hist_queue && g_fs_ready) {
       HistLine hl;
@@ -9652,8 +10716,13 @@ static void housekeep_task(void*) {
       }
       if (f) f.close();
     }
-    if (!eew_active_now()) housekeep_file_work();
-    if (!eew_active_now()) schedule_cycle();
+    if (!eew_active_now())
+      run_contained("housekeep-file-work",
+                    [] { housekeep_file_work(); });
+    if (!eew_active_now()) {
+      note_processing(kProcSchedule);
+      run_contained("schedule", [] { schedule_cycle(); });
+    }
     if (!reset_reason_logged) {
       reset_reason_logged = true;
       persist_logf(LogLvl::kInfo, "[boot] reset_reason=%d %s fw=%s",
@@ -9677,7 +10746,9 @@ static void housekeep_task(void*) {
           LogLvl::kInfo,
           "[health] heap=%lu max=%lu reserve=%u fetch_ok=%lu "
           "fetch_ng=%lu fetch_consec=%lu host_fail=%lu "
-          "backoff_suppressed=%lu sat_frame_age=%lus "
+          "backoff_suppressed=%lu sat_state=%s sat_frame_age=%lus "
+          "sat43=%lu sat44=%lu sat63=%lu sat_null44=%lu "
+          "sat_dup=%lu sat_buffered=%lu sat_drop=%lu "
           "mqtt_pub=%lu mqtt_drop=%lu mqtt_up=%d "
           "discord_ok=%lu discord_fail=%lu discord_drop=%lu",
           (unsigned long)ESP.getFreeHeap(),
@@ -9688,16 +10759,156 @@ static void housekeep_task(void*) {
           (unsigned long)g_fetch_consecutive_failures,
           (unsigned long)worst_host_failures,
           (unsigned long)backoff_suppressed,
+          jpeqlite_sat::receiver_state_name(receiver_state_now()),
           (unsigned long)(g_sat_watch.have_frame()
                               ? g_sat_watch.frame_age_ms(millis()) /
                                     1000
                               : 999999),
+          (unsigned long)jpeqlite_sat::load_relaxed(
+              g_sat_stats.rx_mt43),
+          (unsigned long)jpeqlite_sat::load_relaxed(
+              g_sat_stats.rx_mt44),
+          (unsigned long)jpeqlite_sat::load_relaxed(
+              g_sat_stats.rx_mt63_null),
+          (unsigned long)jpeqlite_sat::load_relaxed(
+              g_sat_stats.null_mt44),
+          (unsigned long)jpeqlite_sat::load_relaxed(
+              g_sat_stats.offer_duplicate),
+          (unsigned long)jpeqlite_sat::load_relaxed(
+              g_sat_stats.offer_buffered),
+          (unsigned long)(jpeqlite_sat::load_relaxed(
+                              g_sat_stats.drop_normal_full) +
+                          jpeqlite_sat::load_relaxed(
+                              g_sat_stats.offer_nothing)),
           (unsigned long)g_send.mqtt_pub,
           (unsigned long)g_send.mqtt_drop,
           g_send.mqtt_up ? 1 : 0,
           (unsigned long)g_send.discord_ok,
           (unsigned long)g_send.discord_fail,
           (unsigned long)g_send.discord_drop);
+      // Panic material (0.2.20), second line so each stays
+      // inside the 240-byte persist buffer: heap minimum, task
+      // stack high-water marks (raw FreeRTOS units), TLS context
+      // count, last processing kind, copy-health state, and the
+      // contained-allocation count.  Fixed-format, no allocation
+      // beyond the log queue's bounded line.
+      auto hwm = [](TaskHandle_t h) -> unsigned long {
+        return h ? (unsigned long)uxTaskGetStackHighWaterMark(h)
+                 : 0ul;
+      };
+      int tls_count = (g_ws_p2p_up ? 1 : 0) +
+                      (g_ws_wolfx_up ? 1 : 0) +
+                      fetch_sessions_open() +
+                      (g_discord_tls_active ? 1 : 0) +
+                      (g_mail_tls_active ? 1 : 0) +
+                      (g_ota_tls_active ? 1 : 0) +
+                      ((g_send.mqtt_up && JPEQ_MQTT_TLS) ? 1 : 0);
+      auto dh = copy_health_snapshot(g_discord_health);
+      auto mh = copy_health_snapshot(g_mqtt_health);
+      persist_logf(
+          LogLvl::kInfo,
+          "[health2] heap_min=%lu psram_free=%lu tls=%d "
+          "proc=%s proc_age=%lus alloc_contained=%lu "
+          "stack housekeep=%lu router=%lu net=%lu ws=%lu "
+          "ws_wolfx=%lu eew=%lu sat=%lu tx=%lu",
+          (unsigned long)ESP.getMinFreeHeap(),
+          (unsigned long)ESP.getFreePsram(), tls_count,
+          processing_name(g_last_processing),
+          (unsigned long)((millis() - g_last_processing_ms) /
+                          1000),
+          (unsigned long)g_alloc_contained,
+          hwm(g_housekeep_task_handle), hwm(g_router_task_handle),
+          hwm(g_net_task_handle), hwm(g_ws_task_handle),
+          hwm(g_ws_wolfx_task_handle), hwm(g_eew_task_handle),
+          hwm(g_sat_task_handle), hwm(g_tx_task_handle));
+      persist_logf(
+          LogLvl::kInfo,
+          "[health2] stack mqtt=%lu discord=%lu mail=%lu "
+          "ota=%lu dm=%lu display=%lu "
+          "dc_h ok=%lu fail=%lu drop=%lu consec=%d emerg=%d "
+          "pend=%d ok_age=%lus mq_h ok=%lu fail=%lu "
+          "drop=%lu consec=%d emerg=%d pend=%d ok_age=%lus",
+          hwm(g_mqtt_task_handle), hwm(g_discord_task_handle),
+          hwm(g_mail_task_handle), hwm(g_ota_task_handle),
+          hwm(g_dm_task_handle), hwm(g_display_task_handle),
+          (unsigned long)dh.success(), (unsigned long)dh.failure(),
+          (unsigned long)dh.drop(), dh.consecutive_failures(),
+          dh.emergency_unrecovered() ? 1 : 0, dh.pending(),
+          (unsigned long)(dh.have_success()
+                              ? dh.last_success_age_ms(millis()) /
+                                    1000
+                              : 999999),
+          (unsigned long)mh.success(), (unsigned long)mh.failure(),
+          (unsigned long)mh.drop(), mh.consecutive_failures(),
+          mh.emergency_unrecovered() ? 1 : 0, mh.pending(),
+          (unsigned long)(mh.have_success()
+                              ? mh.last_success_age_ms(millis()) /
+                                    1000
+                              : 999999));
+      // SPRESENSE v1.9 signal breakdown (alive11/alive12).
+      persist_logf(
+          LogLvl::kInfo,
+          "[health2] sat gps=%d l1ca=%d l1s=%d oth=%d used=%d "
+          "cnmax=%d cnmean=%d alive11_age=%lus alive12_age=%lus "
+          "l1s_el=%.32s l1ca_cn=%.48s",
+          g_receiver_fields.gps_count,
+          g_receiver_fields.l1ca_count,
+          g_receiver_fields.l1s_tracked,
+          g_receiver_fields.oth_count,
+          g_receiver_fields.used_count,
+          g_receiver_fields.cn_max_dbhz,
+          g_receiver_fields.cn_mean_dbhz,
+          (unsigned long)(g_alive11_ms
+                              ? (millis() - g_alive11_ms) / 1000
+                              : 999999),
+          (unsigned long)(g_alive12_ms
+                              ? (millis() - g_alive12_ms) / 1000
+                              : 999999),
+          g_receiver_fields.l1s_el[0] ? g_receiver_fields.l1s_el
+                                      : "-",
+          g_receiver_fields.l1ca_cn[0]
+              ? g_receiver_fields.l1ca_cn
+              : "-");
+    }
+    // Satellite receiver state transitions (0.2.20): one line
+    // per change, blank start/end included, so installation
+    // conditions and receiver state can be separated afterwards.
+    {
+      static int last_sat_state = -1;
+      static uint32_t sat_state_since_ms = 0;
+      auto state = receiver_state_now();
+      if (static_cast<int>(state) != last_sat_state) {
+        uint32_t now_ms = millis();
+        persist_logf(
+            LogLvl::kInfo,
+            "[sat] state %s -> %s after=%lus frame_age=%lus "
+            "hk_age=%lus gnss=%d l1s=%d sat=%d selm=%d",
+            last_sat_state < 0
+                ? "boot"
+                : jpeqlite_sat::receiver_state_name(
+                      static_cast<jpeqlite_sat::ReceiverState>(
+                          last_sat_state)),
+            jpeqlite_sat::receiver_state_name(state),
+            (unsigned long)(last_sat_state < 0
+                                ? 0
+                                : (now_ms - sat_state_since_ms) /
+                                      1000),
+            (unsigned long)(g_sat_watch.have_frame()
+                                ? g_sat_watch.frame_age_ms(now_ms) /
+                                      1000
+                                : 999999),
+            (unsigned long)(
+                g_sat_watch.have_housekeeping()
+                    ? g_sat_watch.housekeeping_age_ms(now_ms) /
+                          1000
+                    : 999999),
+            g_receiver_fields.gnss_started,
+            g_receiver_fields.l1s_tracked,
+            g_receiver_fields.sat_tracked,
+            g_receiver_fields.sel_mask);
+        last_sat_state = static_cast<int>(state);
+        sat_state_since_ms = now_ms;
+      }
     }
     alive.observe(slot_tx, g_alive_tx, millis());
     alive.observe(slot_mqtt, g_alive_mqtt, millis());
@@ -9707,6 +10918,22 @@ static void housekeep_task(void*) {
       esp_task_wdt_reset();
     } else if (millis() - last_stale_log_ms >= 60000) {
       last_stale_log_ms = millis();
+      // Record the stale task where it can be read after the
+      // watchdog reboot: RTC memory (immediate) plus the
+      // persisted state (housekeep writes it this same second,
+      // well inside the 30 s watchdog window).
+      const char* stale = alive.stale_name(millis());
+      uint32_t stale_age_sec = alive.stale_age_ms(millis()) / 1000;
+      if (stale) {
+        std::snprintf(g_rtc_wdt_task, sizeof(g_rtc_wdt_task),
+                      "%s", stale);
+        g_rtc_wdt_age_sec = stale_age_sec;
+        g_rtc_wdt_magic = kRtcWdtMagic;
+        g_persist.wdt_stale_task = stale;
+        g_persist.wdt_stale_age_sec = stale_age_sec;
+        g_persist.wdt_stale_epoch = now_epoch_sec();
+        mark_persist_dirty();
+      }
       persist_logf(LogLvl::kError,
                    "[wdt] task %s stale age=%lus; watchdog "
                    "not fed",
@@ -9753,6 +10980,83 @@ static void txstat_dump() {
       (unsigned long)g_node_db.size(),
       (unsigned long)g_node_db.keyfix_count(),
       (unsigned long)g_pending_ack.size());
+}
+
+static void satstat_dump() {
+  using jpeqlite_sat::load_relaxed;
+  const auto& st = g_sat_stats;
+  uint32_t now = millis();
+  Serial.printf(
+      "SATSTAT state=%s frame_age=%lus hk_age=%lus "
+      "gnss=%d l1s=%d sat=%d selm=%d last_svid=%ld last_mt=%ld\n",
+      jpeqlite_sat::receiver_state_name(receiver_state_now()),
+      (unsigned long)(g_sat_watch.have_frame()
+                          ? g_sat_watch.frame_age_ms(now) / 1000
+                          : 999999),
+      (unsigned long)(g_sat_watch.have_housekeeping()
+                          ? g_sat_watch.housekeeping_age_ms(now) /
+                                1000
+                          : 999999),
+      g_receiver_fields.gnss_started, g_receiver_fields.l1s_tracked,
+      g_receiver_fields.sat_tracked, g_receiver_fields.sel_mask,
+      (long)st.last_svid.load(std::memory_order_relaxed),
+      (long)st.last_mt.load(std::memory_order_relaxed));
+  Serial.printf(
+      "SATSTAT alive11_age=%lus gps=%d l1ca=%d l1s=%d oth=%d "
+      "used=%d cnmax=%d cnmean=%d alive12_age=%lus "
+      "l1s_el=%s l1ca_cn=%s\n",
+      (unsigned long)(g_alive11_ms
+                          ? (now - g_alive11_ms) / 1000
+                          : 999999),
+      g_receiver_fields.gps_count, g_receiver_fields.l1ca_count,
+      g_receiver_fields.l1s_tracked, g_receiver_fields.oth_count,
+      g_receiver_fields.used_count, g_receiver_fields.cn_max_dbhz,
+      g_receiver_fields.cn_mean_dbhz,
+      (unsigned long)(g_alive12_ms
+                          ? (now - g_alive12_ms) / 1000
+                          : 999999),
+      g_receiver_fields.l1s_el[0] ? g_receiver_fields.l1s_el
+                                  : "-",
+      g_receiver_fields.l1ca_cn[0] ? g_receiver_fields.l1ca_cn
+                                   : "-");
+  Serial.printf(
+      "SATSTAT rx43=%lu rx44=%lu rx63=%lu rx_other=%lu "
+      "null44=%lu rejected=%lu housekeeping=%lu "
+      "training=%lu anomaly=%lu\n",
+      (unsigned long)load_relaxed(st.rx_mt43),
+      (unsigned long)load_relaxed(st.rx_mt44),
+      (unsigned long)load_relaxed(st.rx_mt63_null),
+      (unsigned long)load_relaxed(st.rx_other_mt),
+      (unsigned long)load_relaxed(st.null_mt44),
+      (unsigned long)load_relaxed(st.rejected_line),
+      (unsigned long)load_relaxed(st.housekeeping),
+      (unsigned long)load_relaxed(st.training_test),
+      (unsigned long)load_relaxed(st.classification_anomaly));
+  Serial.printf(
+      "SATSTAT queued_urgent=%lu queued_normal=%lu "
+      "overflow=%lu evict_normal=%lu evict_urgent=%lu "
+      "drop_normal_full=%lu\n",
+      (unsigned long)load_relaxed(st.queued_urgent),
+      (unsigned long)load_relaxed(st.queued_normal),
+      (unsigned long)load_relaxed(st.overflow_urgent),
+      (unsigned long)load_relaxed(st.evict_normal),
+      (unsigned long)load_relaxed(st.evict_urgent),
+      (unsigned long)load_relaxed(st.drop_normal_full));
+  Serial.printf(
+      "SATSTAT offer_queued=%lu duplicate=%lu suppressed=%lu "
+      "buffered_marine=%lu marine_flush_chunks=%lu "
+      "nothing_queued=%lu unknown=%lu below_threshold=%lu "
+      "disabled=%lu alloc_fail=%lu\n",
+      (unsigned long)load_relaxed(st.offer_queued),
+      (unsigned long)load_relaxed(st.offer_duplicate),
+      (unsigned long)load_relaxed(st.offer_suppressed),
+      (unsigned long)load_relaxed(st.offer_buffered),
+      (unsigned long)load_relaxed(st.marine_flush_queued),
+      (unsigned long)load_relaxed(st.offer_nothing),
+      (unsigned long)load_relaxed(st.offer_unknown),
+      (unsigned long)load_relaxed(st.offer_below_threshold),
+      (unsigned long)load_relaxed(st.offer_disabled),
+      (unsigned long)load_relaxed(st.alloc_fail));
 }
 
 static void ota_status_dump() {
@@ -10033,6 +11337,8 @@ static void serial_command(const char* line) {
     latency_dump();
   } else if (std::strcmp(line, "txstat") == 0) {
     txstat_dump();
+  } else if (std::strcmp(line, "satstat") == 0) {
+    satstat_dump();
   } else if (std::strcmp(line, "testtx") == 0) {
     // One [[TEST]] chunk through guard+split+queue at urgent
     // priority, with latency record.  Transmits on the real
@@ -10486,7 +11792,7 @@ static void serial_command(const char* line) {
                      "'relay' for counters");
     }
   } else if (line[0]) {
-    Serial.println("commands: lat / txstat / testtx / mailtest / qtest [n] [prio] / qclear / heapstat / shot / "
+    Serial.println("commands: lat / txstat / satstat / testtx / mailtest / qtest [n] [prio] / qclear / heapstat / shot / "
                    "dmtest <text> / nodes / radio / netstat / netdiag / eewtest / "
                    "cfg / cfg set KEY value / cfg save|load|reset / "
                    "log tail [n] / log clear / log stat / "
@@ -10585,6 +11891,14 @@ void setup() {
   Serial.printf("[boot] reset_reason=%d %s\n",
                 static_cast<int>(esp_reset_reason()),
                 reset_reason_name(esp_reset_reason()));
+  if (g_rtc_wdt_magic == kRtcWdtMagic && g_rtc_wdt_task[0]) {
+    Serial.printf("[wdt] previous stale task=%s age=%lus "
+                  "(RTC record)\n",
+                  g_rtc_wdt_task,
+                  (unsigned long)g_rtc_wdt_age_sec);
+    // Keep the record until a later stale event replaces it;
+    // the persisted-state copy is logged in persist_restore().
+  }
 #if JPEQLITE_OTA_TEST_BAD_HEALTH
   Serial.println("[ota] TEST bad-health build: health gate will "
                  "not observe WiFi/time/radio");
@@ -10656,6 +11970,7 @@ void setup() {
   g_cfg_mutex = xSemaphoreCreateMutex();
   g_log_mutex = xSemaphoreCreateMutex();
   g_ota_mutex = xSemaphoreCreateMutex();
+  g_copy_mirror_mutex = xSemaphoreCreateMutex();
   g_relay_mutex = xSemaphoreCreateMutex();
   g_testall_mutex = xSemaphoreCreateMutex();
   g_relay_inject_queue = queue_psram(16, sizeof(RxRaw));
@@ -10764,10 +12079,10 @@ void setup() {
     esp_task_wdt_reconfigure(&wdt_cfg);
 
   xTaskCreatePinnedToCoreWithCaps(
-      eew_task, "eew", 8192, nullptr, kPrioEew, nullptr, 0,
+      eew_task, "eew", 8192, nullptr, kPrioEew, &g_eew_task_handle, 0,
       MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   xTaskCreatePinnedToCoreWithCaps(
-      sat_rx_task, "sat_rx", 6144, nullptr, kPrioSatRx, nullptr, 0,
+      sat_rx_task, "sat_rx", 6144, nullptr, kPrioSatRx, &g_sat_task_handle, 0,
       MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   // Stacks in PSRAM for tasks that never write flash themselves
   // (a PSRAM-stack task writing flash asserts when the cache is
@@ -10777,13 +12092,13 @@ void setup() {
   // (their flash writes are deferred to housekeep via dirty
   // flags); only housekeep keeps an internal stack.
   xTaskCreatePinnedToCoreWithCaps(
-      router_task, "router", 8192, nullptr, kPrioRouter, nullptr, 1,
+      router_task, "router", 8192, nullptr, kPrioRouter, &g_router_task_handle, 1,
       MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   xTaskCreatePinnedToCoreWithCaps(
-      tx_task, "tx", 8192, nullptr, kPrioTx, nullptr, 1,
+      tx_task, "tx", 8192, nullptr, kPrioTx, &g_tx_task_handle, 1,
       MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   xTaskCreatePinnedToCoreWithCaps(
-      dm_task, "dm", 8192, nullptr, kPrioDm, nullptr, 1,
+      dm_task, "dm", 8192, nullptr, kPrioDm, &g_dm_task_handle, 1,
       MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   // One task per EEW WebSocket (simultaneous hold): a blocking
   // reconnect on one route must not delay the other's frames.
@@ -10798,26 +12113,28 @@ void setup() {
       net_task, "net", 12288, nullptr, kPrioNet, &g_net_task_handle,
       1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   xTaskCreatePinnedToCoreWithCaps(
-      mqtt_task, "mqtt", 6144, nullptr, kPrioMqtt, nullptr, 1,
+      mqtt_task, "mqtt", 6144, nullptr, kPrioMqtt, &g_mqtt_task_handle, 1,
       MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   xTaskCreatePinnedToCoreWithCaps(
-      discord_task, "discord", 8192, nullptr, kPrioDiscord, nullptr,
+      discord_task, "discord", 8192, nullptr, kPrioDiscord, &g_discord_task_handle,
       1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   xTaskCreatePinnedToCoreWithCaps(
-      mail_task, "mail", 8192, nullptr, kPrioNet, nullptr, 1,
+      mail_task, "mail", 8192, nullptr, kPrioNet, &g_mail_task_handle, 1,
       MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   // 16 KiB internal stack: at 6144 the log-export batch
   // (MailJob locals, 1776-byte housekeep_file_work frame)
   // plus LittleFS open depth tripped the stack canary at
   // every boot (build-20261217-185046, 2026-12-17).
   xTaskCreatePinnedToCore(housekeep_task, "housekeep", 16384, nullptr,
-                          kPrioHousekeep, nullptr, 1);
+                          kPrioHousekeep, &g_housekeep_task_handle,
+                          1);
   // OTA: internal stack (flash writes), low priority, core 1.
   // 16 KiB: HttpSession::get holds a 2 KiB chunk buffer and the
   // manifest parser recurses; 6 KiB tripped the stack canary on
   // the spare unit at first manifest fetch (2026-12-13).
   if (xTaskCreatePinnedToCore(ota_task, "ota", 16384, nullptr,
-                              kPrioNet, nullptr, 1) != pdPASS)
+                              kPrioNet, &g_ota_task_handle,
+                              1) != pdPASS)
     Serial.println("[ota] task create FAILED (internal heap?)");
 #if JPEQLITE_TFT_DISPLAY
   touch_cal_load();  // setup stack is internal; display stack is PSRAM
@@ -10828,11 +12145,11 @@ void setup() {
   if (xTaskCreatePinnedToCoreWithCaps(
           display_task, "display",
           jpeq_settings::kDisplayTaskStackBytes, nullptr,
-          kPrioDisplay, nullptr, 1,
+          kPrioDisplay, &g_display_task_handle, 1,
           MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS)
     Serial.println("[display] task create FAILED (PSRAM?)");
 #endif
-  Serial.println("commands: lat / txstat / testtx / mailtest / qtest [n] [prio] / qclear / heapstat / shot / "
+  Serial.println("commands: lat / txstat / satstat / testtx / mailtest / qtest [n] [prio] / qclear / heapstat / shot / "
                  "dmtest <text> / nodes / radio / netstat / netdiag / eewtest / "
                  "cfg / cfg set KEY value / cfg save|load|reset / "
                  "log tail [n] / log clear / log stat / "
@@ -10861,7 +12178,8 @@ void loop() {
     if (c == '\n' || c == '\r') {
       if (line_len > 0) {
         line[line_len] = '\0';
-        serial_command(line);
+        run_contained("serial-command",
+                      [&] { serial_command(line); });
         line_len = 0;
       }
     } else if (line_len < sizeof(line) - 1) {

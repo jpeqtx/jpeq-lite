@@ -419,6 +419,17 @@ int main() {
           bw_code(500000) == 0x06);
     CHECK(pacing_ms(2, false) == 5000 && pacing_ms(1, false) == 5000 &&
           pacing_ms(3, false) == 3000);
+    // 0.2.19: interval/split bind non-emergency only.  An
+    // interrupt chunk leaves only the urgent tail even as a
+    // non-final split chunk; non-emergency keeps split gap
+    // then normal interval; config values still apply.
+    CHECK(pacing_after_chunk(true, 2, false) == 3000);
+    CHECK(pacing_after_chunk(true, 2, true) == 3000);
+    CHECK(pacing_after_chunk(false, 2, false) == 5000);
+    CHECK(pacing_after_chunk(false, 2, true) == 8000);
+    CHECK(pacing_after_chunk(false, 3, false) == 3000);
+    CHECK(pacing_after_chunk(true, 2, true, 24000, 15000) == 15000);
+    CHECK(pacing_after_chunk(false, 2, true, 24000, 15000) == 24000);
     // EEW preempts pacing; normal waits; FIFO within priority.
     HeldChunk held[3] = {{5, 1}, {3, 2}, {2, 3, true}};
     CHECK(pick_next(held, 3, 1000, 13000) == 2);   // urgent now

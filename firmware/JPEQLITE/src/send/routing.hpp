@@ -121,6 +121,27 @@ inline uint32_t pacing_ms(int send_kind, bool last_chunk = true,
   }
 }
 
+// Pacing horizon after one chunk went out (2026-12-25,
+// 0.2.19): the send interval and the split rule bind the
+// non-emergency side only.  An interrupt chunk (J/L-ALERT,
+// EEW, tsunami) leaves only the short urgent tail, and the
+// next interrupt chunk ignores even that (pick_next).  A
+// non-emergency chunk leaves the split gap inside its group
+// and the normal interval after its last chunk, so routine
+// traffic levels itself without ever delaying an emergency.
+// Split form is unchanged: 200-byte chunks from
+// split_for_transport, title/body order preserved, no chunk
+// numbering added, and a full queue never silently discards
+// the remainder of a split (send_queue overflow evicts the
+// lowest-priority chunk and counts it).
+inline uint32_t pacing_after_chunk(bool interrupt, int send_kind,
+                                   bool last_chunk,
+                                   uint32_t normal_ms = 8000,
+                                   uint32_t urgent_ms = 3000) {
+  if (interrupt) return urgent_ms;
+  return pacing_ms(send_kind, last_chunk, normal_ms, urgent_ms);
+}
+
 // Preemption decision over the chunks the TX task is holding.
 // Returns the index to send now, or -1 to keep waiting (pacing).
 // Interrupt chunks always send immediately; otherwise the

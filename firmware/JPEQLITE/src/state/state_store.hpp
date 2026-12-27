@@ -57,6 +57,21 @@ inline constexpr std::size_t kMaxTimeBytes = 16;       // "HH:MM" etc.
 inline constexpr std::size_t kMaxEventIdBytes = 128;
 inline constexpr std::size_t kMaxGradeBytes = 16;
 inline constexpr std::size_t kMaxSlotBytes = 32;
+// 0.2.20 restart-survival sections (additive tags; files without
+// them load as before).  Caps mirror the sketch queues: held
+// startup messages 32, Discord queue depth 2, MQTT queue depth 8,
+// tornado stage record 256.
+inline constexpr std::size_t kMaxTornadoStages = 256;
+inline constexpr std::size_t kMaxHeldMessages = 32;
+inline constexpr std::size_t kMaxHeldLines = 64;
+inline constexpr std::size_t kMaxHeldFacets = 128;
+inline constexpr std::size_t kMaxHeldTextBytes = 1024;
+inline constexpr std::size_t kMaxHeldKeyBytes = 256;
+inline constexpr std::size_t kMaxDiscordCopies = 2;
+inline constexpr std::size_t kMaxDiscordTextBytes = 2047;
+inline constexpr std::size_t kMaxMqttCopies = 8;
+inline constexpr std::size_t kMaxMqttTopicBytes = 95;
+inline constexpr std::size_t kMaxMqttDataBytes = 320;
 // Worst case at the caps above is roughly 155 KB of text; the
 // serialized form is rejected beyond this size in both
 // directions, so a damaged or foreign file cannot force a large
@@ -132,6 +147,48 @@ struct TsunamiPersist {
   int64_t issue_epoch = 0;
 };
 
+// Tornado advisory stage per (office|validity) key: 50 advisory,
+// 51 sighting.  Persisted so a reboot cannot resend a stage that
+// already went out under a different feed entry id.
+struct TornadoStagePersist {
+  std::string key;
+  int stage = 0;
+};
+
+// A rendered network message held during the startup suppression
+// window.  Its tracker sent-snapshot is already recorded when it
+// is held, so without this record a reboot inside the window
+// would lose the message for good (no re-reception recovery).
+struct HeldMessagePersist {
+  struct Line { int priority = 7; std::string text; };
+  struct Facet {
+    std::string subject, name, value;
+  };
+  int dc = 0;
+  bool is_test = false;
+  bool is_update = false;
+  bool clear_subjects = false;
+  bool force_emit = false;
+  std::string source_tag;
+  std::string subject_key;
+  std::string content_key;
+  std::vector<Line> lines;
+  std::vector<Facet> facets;
+};
+
+// Queued Discord/MQTT copies.  The LoRa chunk has already gone
+// out when a copy queues, so a reboot would lose the copy with
+// no recovery path; the queue mirrors are persisted instead.
+struct DiscordCopyPersist {
+  bool urgent = false;
+  std::string text;
+};
+struct MqttCopyPersist {
+  int priority = 7;
+  std::string topic;
+  std::vector<uint8_t> data;  // envelope bytes
+};
+
 struct PersistedState {
   int64_t saved_epoch = 0;         // when serialize() was called
   std::vector<WeatherSentArea> weather_sent;
@@ -150,13 +207,26 @@ struct PersistedState {
   // slot sent, e.g. "2026-12-13T15", "" = none yet.
   std::string scheduled_test_last_slot;
   int64_t scheduled_test_last_epoch = 0;
+  std::vector<TornadoStagePersist> tornado_stages;
+  std::vector<HeldMessagePersist> held_messages;
+  std::vector<DiscordCopyPersist> discord_copies;
+  std::vector<MqttCopyPersist> mqtt_copies;
+  // Last watchdog stale task (name/age/epoch), recorded when the
+  // housekeep liveness watch first names it, so the record can
+  // be read after the watchdog reboot it precedes.
+  std::string wdt_stale_task;
+  int64_t wdt_stale_age_sec = 0;
+  int64_t wdt_stale_epoch = 0;
 
   bool empty() const {
     return weather_sent.empty() && volcanoes.empty() &&
            rivers.empty() && typhoons.empty() &&
            tsunami.areas.empty() && processed_hashes.empty() &&
            memorial_sent_keys.empty() &&
-           scheduled_test_last_slot.empty();
+           scheduled_test_last_slot.empty() &&
+           tornado_stages.empty() && held_messages.empty() &&
+           discord_copies.empty() && mqtt_copies.empty() &&
+           wdt_stale_task.empty();
   }
 };
 
@@ -633,6 +703,96 @@ inline SerializeResult serialize(const PersistedState& st) {
     }
   }
 
+  if (st.tornado_stages.size() > kMaxTornadoStages)
+    return fail("tornado stages over cap");
+  for (const TornadoStagePersist& t : st.tornado_stages) {
+    if (t.key.empty() || !validString(t.key, kMaxHeldKeyBytes) ||
+        (t.stage != 50 && t.stage != 51))
+      return fail("tornado stage invalid");
+    out += "N\t";
+    appendInt(out, t.stage); out += '\t';
+    out += escapeField(t.key);
+    out += '\n';
+  }
+
+  if (st.held_messages.size() > kMaxHeldMessages)
+    return fail("held messages over cap");
+  for (const HeldMessagePersist& h : st.held_messages) {
+    if (h.lines.empty() || h.lines.size() > kMaxHeldLines ||
+        h.facets.size() > kMaxHeldFacets || h.dc < 0 || h.dc > 99 ||
+        !validString(h.source_tag, kMaxShortBytes) ||
+        !validString(h.subject_key, kMaxHeldKeyBytes) ||
+        !validString(h.content_key, kMaxHeldKeyBytes))
+      return fail("held message invalid");
+    out += "H\t";
+    appendInt(out, h.dc); out += '\t';
+    out += h.is_test ? '1' : '0'; out += '\t';
+    out += h.is_update ? '1' : '0'; out += '\t';
+    out += h.clear_subjects ? '1' : '0'; out += '\t';
+    out += h.force_emit ? '1' : '0'; out += '\t';
+    out += escapeField(h.source_tag); out += '\t';
+    out += escapeField(h.subject_key); out += '\t';
+    out += escapeField(h.content_key);
+    out += '\n';
+    for (const auto& line : h.lines) {
+      if (line.priority < 0 || line.priority > 99 ||
+          line.text.empty() ||
+          !validString(line.text, kMaxHeldTextBytes))
+        return fail("held line invalid");
+      out += "L\t";
+      appendInt(out, line.priority); out += '\t';
+      out += escapeField(line.text);
+      out += '\n';
+    }
+    for (const auto& facet : h.facets) {
+      if (!validString(facet.subject, kMaxHeldKeyBytes) ||
+          !validString(facet.name, kMaxHeldKeyBytes) ||
+          !validString(facet.value, kMaxHeldKeyBytes))
+        return fail("held facet invalid");
+      out += "F\t";
+      out += escapeField(facet.subject); out += '\t';
+      out += escapeField(facet.name); out += '\t';
+      out += escapeField(facet.value);
+      out += '\n';
+    }
+  }
+
+  if (st.discord_copies.size() > kMaxDiscordCopies)
+    return fail("discord copies over cap");
+  for (const DiscordCopyPersist& d : st.discord_copies) {
+    if (d.text.empty() ||
+        !validString(d.text, kMaxDiscordTextBytes))
+      return fail("discord copy invalid");
+    out += "D\t";
+    out += d.urgent ? '1' : '0'; out += '\t';
+    out += escapeField(d.text);
+    out += '\n';
+  }
+
+  if (st.mqtt_copies.size() > kMaxMqttCopies)
+    return fail("mqtt copies over cap");
+  for (const MqttCopyPersist& q : st.mqtt_copies) {
+    if (q.priority < 0 || q.priority > 99 || q.data.empty() ||
+        q.data.size() > kMaxMqttDataBytes ||
+        !validString(q.topic, kMaxMqttTopicBytes))
+      return fail("mqtt copy invalid");
+    out += "Q\t";
+    appendInt(out, q.priority); out += '\t';
+    out += escapeField(q.topic); out += '\t';
+    for (uint8_t byte : q.data) appendHex(out, byte, 2);
+    out += '\n';
+  }
+
+  if (!st.wdt_stale_task.empty()) {
+    if (!validString(st.wdt_stale_task, kMaxShortBytes))
+      return fail("wdt stale task invalid");
+    out += "Y\t";
+    appendInt(out, st.wdt_stale_age_sec); out += '\t';
+    appendInt(out, st.wdt_stale_epoch); out += '\t';
+    out += escapeField(st.wdt_stale_task);
+    out += '\n';
+  }
+
   if (!st.scheduled_test_last_slot.empty()) {
     out += "X\t";
     out += escapeField(st.scheduled_test_last_slot); out += '\t';
@@ -723,6 +883,7 @@ inline DeserializeResult deserialize(std::string_view text) {
 
   PersistedState st;
   bool seen_saved = false, seen_tsunami = false, seen_sched = false;
+  bool seen_wdt = false;
   std::vector<uint64_t> processed_raw;
 
   for (std::size_t li = 1; li < lines.size(); ++li) {
@@ -908,6 +1069,111 @@ inline DeserializeResult deserialize(std::string_view text) {
       if (memorialAlreadySent(st, s1))
         return failWith("duplicate memorial key");
       st.memorial_sent_keys.push_back(s1);
+    } else if (tag == "N") {
+      // N <stage> <key>
+      if (f.size() != 3 || !parseInt(f[1], 50, 51, a) ||
+          !unescapeField(f[2], s1) || s1.empty() ||
+          !validString(s1, kMaxHeldKeyBytes))
+        return failWith("bad tornado stage line");
+      if (st.tornado_stages.size() >= kMaxTornadoStages)
+        return failWith("tornado stages over cap");
+      bool dup = false;
+      for (auto& t : st.tornado_stages)
+        if (t.key == s1) {
+          if (a > t.stage) t.stage = static_cast<int>(a);
+          dup = true;
+        }
+      if (!dup)
+        st.tornado_stages.push_back({s1, static_cast<int>(a)});
+    } else if (tag == "H") {
+      // H <dc> <test> <update> <clear> <force> <source>
+      //   <subject> <content>; L/F lines follow.
+      int64_t dc = 0, t1 = 0, t2 = 0, t3 = 0, t4 = 0;
+      if (f.size() != 9 || !parseInt(f[1], 0, 99, dc) ||
+          !parseInt(f[2], 0, 1, t1) || !parseInt(f[3], 0, 1, t2) ||
+          !parseInt(f[4], 0, 1, t3) || !parseInt(f[5], 0, 1, t4) ||
+          !unescapeField(f[6], s1) || !unescapeField(f[7], s2) ||
+          !unescapeField(f[8], s3) ||
+          !validString(s1, kMaxShortBytes) ||
+          !validString(s2, kMaxHeldKeyBytes) ||
+          !validString(s3, kMaxHeldKeyBytes))
+        return failWith("bad held message line");
+      if (st.held_messages.size() >= kMaxHeldMessages)
+        return failWith("held messages over cap");
+      HeldMessagePersist h;
+      h.dc = static_cast<int>(dc);
+      h.is_test = t1 != 0;
+      h.is_update = t2 != 0;
+      h.clear_subjects = t3 != 0;
+      h.force_emit = t4 != 0;
+      h.source_tag = s1;
+      h.subject_key = s2;
+      h.content_key = s3;
+      st.held_messages.push_back(std::move(h));
+    } else if (tag == "L") {
+      // L <priority> <text> (belongs to the last H line)
+      if (st.held_messages.empty() || f.size() != 3 ||
+          !parseInt(f[1], 0, 99, a) || !unescapeField(f[2], s1) ||
+          s1.empty() || !validString(s1, kMaxHeldTextBytes))
+        return failWith("bad held line");
+      auto& lines = st.held_messages.back().lines;
+      if (lines.size() >= kMaxHeldLines)
+        return failWith("held lines over cap");
+      lines.push_back({static_cast<int>(a), s1});
+    } else if (tag == "F") {
+      // F <subject> <name> <value> (belongs to the last H line)
+      if (st.held_messages.empty() || f.size() != 4 ||
+          !unescapeField(f[1], s1) || !unescapeField(f[2], s2) ||
+          !unescapeField(f[3], s3) ||
+          !validString(s1, kMaxHeldKeyBytes) ||
+          !validString(s2, kMaxHeldKeyBytes) ||
+          !validString(s3, kMaxHeldKeyBytes))
+        return failWith("bad held facet line");
+      auto& facets = st.held_messages.back().facets;
+      if (facets.size() >= kMaxHeldFacets)
+        return failWith("held facets over cap");
+      facets.push_back({s1, s2, s3});
+    } else if (tag == "D") {
+      // D <urgent> <text>
+      if (f.size() != 3 || !parseInt(f[1], 0, 1, a) ||
+          !unescapeField(f[2], s1) || s1.empty() ||
+          !validString(s1, kMaxDiscordTextBytes))
+        return failWith("bad discord copy line");
+      if (st.discord_copies.size() >= kMaxDiscordCopies)
+        return failWith("discord copies over cap");
+      st.discord_copies.push_back({a != 0, s1});
+    } else if (tag == "Q") {
+      // Q <priority> <topic> <hex data>
+      if (f.size() != 4 || !parseInt(f[1], 0, 99, a) ||
+          !unescapeField(f[2], s1) ||
+          !validString(s1, kMaxMqttTopicBytes) ||
+          f[3].empty() || f[3].size() % 2 != 0 ||
+          f[3].size() / 2 > kMaxMqttDataBytes)
+        return failWith("bad mqtt copy line");
+      if (st.mqtt_copies.size() >= kMaxMqttCopies)
+        return failWith("mqtt copies over cap");
+      MqttCopyPersist q;
+      q.priority = static_cast<int>(a);
+      q.topic = s1;
+      for (std::size_t i = 0; i < f[3].size(); i += 2) {
+        uint64_t byte = 0;
+        if (!parseHex(f[3].substr(i, 2), 2, byte))
+          return failWith("bad mqtt copy hex");
+        q.data.push_back(static_cast<uint8_t>(byte));
+      }
+      st.mqtt_copies.push_back(std::move(q));
+    } else if (tag == "Y") {
+      // Y <age_sec> <epoch> <task>
+      if (seen_wdt || f.size() != 4 ||
+          !parseInt(f[1], 0, INT64_MAX, a) ||
+          !parseInt(f[2], INT64_MIN, INT64_MAX, b) ||
+          !unescapeField(f[3], s1) || s1.empty() ||
+          !validString(s1, kMaxShortBytes))
+        return failWith("bad wdt stale line");
+      seen_wdt = true;
+      st.wdt_stale_age_sec = a;
+      st.wdt_stale_epoch = b;
+      st.wdt_stale_task = s1;
     } else if (tag == "X") {
       // X <slot> <epoch>
       if (seen_sched || f.size() != 3 || !unescapeField(f[1], s1) ||
@@ -922,6 +1188,8 @@ inline DeserializeResult deserialize(std::string_view text) {
     }
   }
   if (!seen_saved) return failWith("missing saved line");
+  for (const auto& h : st.held_messages)
+    if (h.lines.empty()) return failWith("held message has no lines");
 
   // Processed ring: duplicates keep the newest position, then
   // keep the newest kProcessedCap (serialize never writes more,
